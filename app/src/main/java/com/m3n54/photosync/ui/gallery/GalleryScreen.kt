@@ -1,0 +1,305 @@
+package com.m3n54.photosync.ui.gallery
+
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.request.videoFrameMillis
+import com.m3n54.photosync.data.local.SyncStatus
+import com.m3n54.photosync.data.media.LocalMediaItem
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+fun GalleryScreen(
+    uiState: GalleryUiState,
+    isSignedIn: Boolean,
+    hasPermission: Boolean,
+    onRequestPermission: () -> Unit,
+    onSelectBucket: (String) -> Unit,
+    onToggleSelect: (Long) -> Unit,
+    onClearSelection: () -> Unit,
+    onOpenViewer: (LocalMediaItem) -> Unit,
+    onStartBackup: (List<Long>) -> Unit,
+    onFreeUpSpace: (List<LocalMediaItem>) -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    var showFreeUpDialog by remember { mutableStateOf(false) }
+    val dateFormat = remember { SimpleDateFormat("dd MMM yyyy", Locale("id", "ID")) }
+    val grouped = remember(uiState.items) {
+        uiState.items.groupBy { dateFormat.format(Date(it.media.dateTakenMillis)) }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Personal Photos Sync") },
+                actions = {
+                    if (uiState.selectedIds.isNotEmpty()) {
+                        TextButton(onClick = onClearSelection) { Text("Batal (${uiState.selectedIds.size})") }
+                    }
+                    IconButton(onClick = onOpenSettings) {
+                        Icon(Icons.Default.Settings, contentDescription = "Pengaturan")
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+        ) {
+            if (!hasPermission) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text("Izinkan akses galeri foto & video untuk mulai mem-backup.")
+                    Spacer(Modifier.size(12.dp))
+                    Button(onClick = onRequestPermission) { Text("Berikan Izin Galeri") }
+                }
+                return@Scaffold
+            }
+
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(uiState.buckets) { bucket ->
+                    FilterChip(
+                        selected = uiState.selectedBucket == bucket,
+                        onClick = { onSelectBucket(bucket) },
+                        label = { Text(bucket) }
+                    )
+                }
+            }
+
+            if (uiState.syncProgress.isRunning) {
+                val p = uiState.syncProgress
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    Text(
+                        "Mengunggah ${p.currentIndex}/${p.totalCount}: ${p.currentFileName}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    LinearProgressIndicator(
+                        progress = { if (p.totalCount > 0) p.currentIndex.toFloat() / p.totalCount else 0f },
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+                    )
+                }
+            }
+
+            val pendingIds = if (uiState.selectedIds.isNotEmpty()) {
+                uiState.selectedIds.toList()
+            } else {
+                uiState.items.filter { it.status == SyncStatus.PENDING || it.status == SyncStatus.FAILED }
+                    .map { it.media.mediaStoreId }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        if (isSignedIn) onStartBackup(pendingIds) else onOpenSettings()
+                    },
+                    enabled = !uiState.syncProgress.isRunning && (pendingIds.isNotEmpty() || !isSignedIn),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (isSignedIn) "Backup (${pendingIds.size})" else "Login Opera Dulu")
+                }
+
+                OutlinedButton(
+                    onClick = { showFreeUpDialog = true },
+                    enabled = uiState.freeUpEligibleItems.isNotEmpty() && !uiState.syncProgress.isRunning
+                ) {
+                    Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Free up (${uiState.freeUpEligibleItems.size})")
+                }
+            }
+
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(108.dp),
+                contentPadding = PaddingValues(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                grouped.forEach { (dateLabel, groupItems) ->
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Text(
+                            text = dateLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                        )
+                    }
+                    items(groupItems, key = { it.media.mediaStoreId }) { entry ->
+                        val isSelected = entry.media.mediaStoreId in uiState.selectedIds
+                        MediaGridTile(
+                            entry = entry,
+                            isSelected = isSelected,
+                            onClick = {
+                                if (uiState.selectedIds.isNotEmpty()) onToggleSelect(entry.media.mediaStoreId)
+                                else onOpenViewer(entry.media)
+                            },
+                            onLongClick = { onToggleSelect(entry.media.mediaStoreId) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showFreeUpDialog) {
+        val mb = uiState.freeUpBytes / (1024.0 * 1024.0)
+        AlertDialog(
+            onDismissRequest = { showFreeUpDialog = false },
+            title = { Text("Free up space") },
+            text = {
+                Text(
+                    "Hapus ${uiState.freeUpEligibleItems.size} file (${String.format(Locale.US, "%.1f", mb)} MB) dari memori HP? " +
+                        "Hanya file yang sudah terkonfirmasi sukses ter-backup ke Google Photos yang akan dihapus."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showFreeUpDialog = false
+                    onFreeUpSpace(uiState.freeUpEligibleItems)
+                }) {
+                    Text("Lanjutkan")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showFreeUpDialog = false }) { Text("Batal") }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MediaGridTile(
+    entry: MediaItemWithStatus,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val context = LocalContext.current
+    val request = remember(entry.media.contentUri) {
+        ImageRequest.Builder(context)
+            .data(entry.media.contentUri)
+            .apply { if (entry.media.isVideo) videoFrameMillis(500) }
+            .crossfade(true)
+            .build()
+    }
+
+    Box(
+        modifier = Modifier
+            .aspectRatio(1f)
+            .clip(RoundedCornerShape(6.dp))
+            .then(
+                if (isSelected) Modifier.border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(6.dp))
+                else Modifier
+            )
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    ) {
+        AsyncImage(
+            model = request,
+            contentDescription = entry.media.displayName,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+        if (entry.media.isVideo) {
+            Icon(
+                imageVector = Icons.Default.PlayCircle,
+                contentDescription = "Video",
+                tint = Color.White,
+                modifier = Modifier.align(Alignment.Center).size(32.dp)
+            )
+        }
+        when (entry.status) {
+            SyncStatus.SYNCED -> Icon(
+                Icons.Default.CheckCircle,
+                contentDescription = "Tersimpan",
+                tint = Color(0xFF10B981),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(4.dp)
+                    .background(Color.Black.copy(alpha = 0.5f), CircleShape)
+                    .size(18.dp)
+            )
+            SyncStatus.FAILED -> Icon(
+                Icons.Default.Error,
+                contentDescription = "Gagal",
+                tint = Color(0xFFEF4444),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(4.dp)
+                    .background(Color.Black.copy(alpha = 0.5f), CircleShape)
+                    .size(18.dp)
+            )
+            else -> Unit
+        }
+    }
+}
