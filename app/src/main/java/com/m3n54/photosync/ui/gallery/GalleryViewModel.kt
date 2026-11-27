@@ -4,11 +4,14 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.m3n54.photosync.data.local.SyncDatabase
+import com.m3n54.photosync.data.local.SyncPreferencesStore
+import com.m3n54.photosync.data.local.SyncSettings
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedItemEntity
 import com.m3n54.photosync.data.media.LocalMediaItem
 import com.m3n54.photosync.data.media.MediaStoreRepository
 import com.m3n54.photosync.domain.DuplicateChecker
+import com.m3n54.photosync.domain.PendingQueueFilter
 import com.m3n54.photosync.domain.SyncProgress
 import com.m3n54.photosync.service.BackupProgressBus
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,6 +32,7 @@ data class GalleryUiState(
     val buckets: List<String> = listOf("All"),
     val selectedBucket: String = "All",
     val selectedIds: Set<Long> = emptySet(),
+    val pendingBackupIds: List<Long> = emptyList(),
     val freeUpEligibleItems: List<LocalMediaItem> = emptyList(),
     val freeUpBytes: Long = 0L,
     val syncProgress: SyncProgress = SyncProgress()
@@ -38,7 +42,8 @@ object GalleryStateMapper {
     fun merge(
         media: List<LocalMediaItem>,
         records: List<SyncedItemEntity>,
-        selectedBucket: String
+        selectedBucket: String,
+        settings: SyncSettings = SyncSettings()
     ): GalleryUiState {
         val byId = records.associateBy { it.mediaStoreId }
         val syncedFps = records
@@ -49,6 +54,7 @@ object GalleryStateMapper {
         val allMerged = media.map { item ->
             val record = byId[item.mediaStoreId]
             val status = when {
+                record?.status == SyncStatus.LOCAL_DELETED -> SyncStatus.LOCAL_DELETED
                 DuplicateChecker.isAlreadySynced(item.mediaStoreId, item.fingerprint, byId, syncedFps) -> SyncStatus.SYNCED
                 record != null -> record.status
                 else -> SyncStatus.PENDING
@@ -62,34 +68,63 @@ object GalleryStateMapper {
             allMerged.filter { it.media.bucketName == selectedBucket }
         }
 
+        val pendingTargets = filtered.filter { entry ->
+            val eligibleStatus = entry.status == SyncStatus.PENDING || entry.status == SyncStatus.FAILED
+            val matchesScope = selectedBucket != "All" ||
+                PendingQueueFilter.isFolderMonitored(entry.media.bucketName, settings)
+            eligibleStatus && matchesScope
+        }.map { it.media.mediaStoreId }
+
         val freeUpTargets = filtered.filter { it.status == SyncStatus.SYNCED }.map { it.media }
         return GalleryUiState(
             items = filtered,
             buckets = listOf("All") + MediaStoreRepository.extractBuckets(media),
             selectedBucket = selectedBucket,
+            pendingBackupIds = pendingTargets,
             freeUpEligibleItems = freeUpTargets,
             freeUpBytes = freeUpTargets.sumOf { it.sizeBytes }
         )
     }
 }
 
+private data class GalleryInputs(
+    val media: List<LocalMediaItem>,
+    val records: List<SyncedItemEntity>,
+    val bucket: String,
+    val selection: Set<Long>,
+    val settings: SyncSettings
+)
+
 class GalleryViewModel(application: Application) : AndroidViewModel(application) {
     private val db = SyncDatabase.getInstance(application)
     private val mediaRepo = MediaStoreRepository(application.contentResolver)
+    private val prefsStore = SyncPreferencesStore.getInstance(application)
 
     private val localMedia = MutableStateFlow<List<LocalMediaItem>>(emptyList())
     private val selectedBucket = MutableStateFlow("All")
     private val selectedIds = MutableStateFlow<Set<Long>>(emptySet())
 
-    val uiState: StateFlow<GalleryUiState> = combine(
+    private val baseInputs = combine(
         localMedia,
         db.syncItemDao().observeAll(),
         selectedBucket,
         selectedIds,
+        prefsStore.settings
+    ) { media, records, bucket, selection, settings ->
+        GalleryInputs(media, records, bucket, selection, settings)
+    }
+
+    val uiState: StateFlow<GalleryUiState> = combine(
+        baseInputs,
         BackupProgressBus.progress
-    ) { media, records, bucket, selection, progress ->
-        GalleryStateMapper.merge(media, records, bucket).copy(
-            selectedIds = selection,
+    ) { inputs, progress ->
+        GalleryStateMapper.merge(
+            media = inputs.media,
+            records = inputs.records,
+            selectedBucket = inputs.bucket,
+            settings = inputs.settings
+        ).copy(
+            selectedIds = inputs.selection,
             syncProgress = progress
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), GalleryUiState())
@@ -114,6 +149,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun clearSelection() {
         selectedIds.value = emptySet()
+    }
+
+    fun dismissBackupSummary() {
+        BackupProgressBus.clearSummary()
     }
 
     fun markLocalDeleted(ids: List<Long>) {

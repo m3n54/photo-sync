@@ -1,0 +1,54 @@
+package com.m3n54.photosync.data.local
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+@RunWith(RobolectricTestRunner::class)
+class SyncPreferencesStoreTest {
+
+    private lateinit var store: SyncPreferencesStore
+
+    @Before
+    fun setup() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.getSharedPreferences("photo_sync_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+        store = SyncPreferencesStore(context)
+    }
+
+    @Test
+    fun persistsAndUpdatesSyncSettings() {
+        val initial = store.currentSettings()
+        assertFalse(initial.autoBackupEnabled)
+        assertTrue(initial.wifiOnly)
+        assertFalse(initial.requireCharging)
+        assertTrue(initial.monitorAllFolders)
+        assertTrue(initial.monitoredFolders.isEmpty())
+
+        store.setAutoBackupEnabled(true)
+        store.setWifiOnly(false)
+        store.setRequireCharging(true)
+        store.setMonitorAllFolders(false)
+        store.toggleMonitoredFolder("Camera")
+        store.toggleMonitoredFolder("WhatsApp Images")
+        store.setIntervalHours(12L)
+
+        val updated = store.currentSettings()
+        assertTrue(updated.autoBackupEnabled)
+        assertFalse(updated.wifiOnly)
+        assertTrue(updated.requireCharging)
+        assertFalse(updated.monitorAllFolders)
+        assertEquals(setOf("Camera", "WhatsApp Images"), updated.monitoredFolders)
+        assertEquals(12L, updated.intervalHours)
+        assertEquals(updated, store.settings.value)
+
+        store.toggleMonitoredFolder("Camera")
+        assertEquals(setOf("WhatsApp Images"), store.currentSettings().monitoredFolders)
+    }
+}

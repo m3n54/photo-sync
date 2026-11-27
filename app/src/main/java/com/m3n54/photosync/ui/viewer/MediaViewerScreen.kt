@@ -51,8 +51,10 @@ import com.m3n54.photosync.ui.gallery.MediaItemWithStatus
 fun MediaViewerScreen(
     items: List<MediaItemWithStatus>,
     initialMediaId: Long,
+    isSignedIn: Boolean = true,
     onBack: () -> Unit,
     onBackupSingle: (Long) -> Unit,
+    onRequireSignIn: () -> Unit = {},
     onDeleteSingle: (LocalMediaItem) -> Unit
 ) {
     val startIndex = items.indexOfFirst { it.media.mediaStoreId == initialMediaId }.coerceAtLeast(0)
@@ -89,15 +91,32 @@ fun MediaViewerScreen(
                         color = Color.LightGray
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (current.status != SyncStatus.SYNCED) {
-                            Button(onClick = { onBackupSingle(current.media.mediaStoreId) }) {
-                                Icon(Icons.Default.CloudUpload, contentDescription = null)
-                                Text(" Backup")
+                        when (current.status) {
+                            SyncStatus.SYNCED -> {
+                                OutlinedButton(onClick = { onDeleteSingle(current.media) }) {
+                                    Icon(Icons.Default.Delete, contentDescription = null)
+                                    Text(" Hapus Lokal")
+                                }
                             }
-                        } else {
-                            OutlinedButton(onClick = { onDeleteSingle(current.media) }) {
-                                Icon(Icons.Default.Delete, contentDescription = null)
-                                Text(" Hapus Lokal")
+                            SyncStatus.LOCAL_DELETED -> Unit
+                            else -> {
+                                val isUploading = current.status == SyncStatus.UPLOADING
+                                Button(
+                                    enabled = !isUploading,
+                                    onClick = {
+                                        if (isSignedIn) onBackupSingle(current.media.mediaStoreId)
+                                        else onRequireSignIn()
+                                    }
+                                ) {
+                                    Icon(Icons.Default.CloudUpload, contentDescription = null)
+                                    Text(
+                                        when {
+                                            isUploading -> " Mengunggah..."
+                                            isSignedIn -> " Backup"
+                                            else -> " Login Dulu"
+                                        }
+                                    )
+                                }
                             }
                         }
                     }

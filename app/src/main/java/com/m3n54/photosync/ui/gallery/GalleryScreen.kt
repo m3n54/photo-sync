@@ -33,6 +33,9 @@ import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -78,6 +81,7 @@ fun GalleryScreen(
     onOpenViewer: (LocalMediaItem) -> Unit,
     onStartBackup: (List<Long>) -> Unit,
     onFreeUpSpace: (List<LocalMediaItem>) -> Unit,
+    onDismissBackupSummary: () -> Unit = {},
     onOpenSettings: () -> Unit
 ) {
     var showFreeUpDialog by remember { mutableStateOf(false) }
@@ -132,25 +136,59 @@ fun GalleryScreen(
                 }
             }
 
-            if (uiState.syncProgress.isRunning) {
-                val p = uiState.syncProgress
+            val progress = uiState.syncProgress
+            if (progress.isRunning) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
                     Text(
-                        "Mengunggah ${p.currentIndex}/${p.totalCount}: ${p.currentFileName}",
+                        "Mengunggah ${progress.currentIndex}/${progress.totalCount}: ${progress.currentFileName}",
                         style = MaterialTheme.typography.bodySmall
                     )
                     LinearProgressIndicator(
-                        progress = { if (p.totalCount > 0) p.currentIndex.toFloat() / p.totalCount else 0f },
+                        progress = { if (progress.totalCount > 0) progress.currentIndex.toFloat() / progress.totalCount else 0f },
                         modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
                     )
+                }
+            } else if (progress.authRequired) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.16f)),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Sesi Google kedaluwarsa. Login ulang via Opera.",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onOpenSettings) { Text("Login Ulang") }
+                    }
+                }
+            } else if (progress.completedCount > 0 || progress.failedCount > 0) {
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Backup selesai: ${progress.completedCount} berhasil, ${progress.failedCount} gagal",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onDismissBackupSummary) { Text("Tutup") }
+                    }
                 }
             }
 
             val pendingIds = if (uiState.selectedIds.isNotEmpty()) {
                 uiState.selectedIds.toList()
             } else {
-                uiState.items.filter { it.status == SyncStatus.PENDING || it.status == SyncStatus.FAILED }
-                    .map { it.media.mediaStoreId }
+                uiState.pendingBackupIds
             }
 
             Row(
@@ -161,7 +199,7 @@ fun GalleryScreen(
                     onClick = {
                         if (isSignedIn) onStartBackup(pendingIds) else onOpenSettings()
                     },
-                    enabled = !uiState.syncProgress.isRunning && (pendingIds.isNotEmpty() || !isSignedIn),
+                    enabled = !progress.isRunning && (pendingIds.isNotEmpty() || !isSignedIn),
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -171,7 +209,7 @@ fun GalleryScreen(
 
                 OutlinedButton(
                     onClick = { showFreeUpDialog = true },
-                    enabled = uiState.freeUpEligibleItems.isNotEmpty() && !uiState.syncProgress.isRunning
+                    enabled = uiState.freeUpEligibleItems.isNotEmpty() && !progress.isRunning
                 ) {
                     Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
@@ -279,6 +317,19 @@ private fun MediaGridTile(
             )
         }
         when (entry.status) {
+            SyncStatus.UPLOADING -> Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(4.dp)
+                    .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+                    .padding(2.dp)
+            ) {
+                CircularProgressIndicator(
+                    strokeWidth = 2.dp,
+                    color = Color.White,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
             SyncStatus.SYNCED -> Icon(
                 Icons.Default.CheckCircle,
                 contentDescription = "Tersimpan",
