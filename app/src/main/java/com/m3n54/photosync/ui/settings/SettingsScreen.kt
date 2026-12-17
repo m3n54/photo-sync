@@ -36,7 +36,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.m3n54.photosync.R
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -68,10 +70,13 @@ fun SettingsScreen(
             TopAppBar(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Kembali")
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.action_back)
+                        )
                     }
                 },
-                title = { Text("Pengaturan & Akun") }
+                title = { Text(stringResource(R.string.settings_title)) }
             )
         }
     ) { padding ->
@@ -85,15 +90,22 @@ fun SettingsScreen(
         ) {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Akun Google Pribadi (5 TB)", style = MaterialTheme.typography.titleMedium)
+                    Text(stringResource(R.string.settings_account_title), style = MaterialTheme.typography.titleMedium)
                     Text(
-                        if (uiState.isSignedIn) "Terhubung: ${uiState.email ?: "Akun aktif"}"
-                        else "Belum login (OAuth akan dibuka lewat browser non-Chrome tepercaya)",
+                        if (uiState.isSignedIn) {
+                            stringResource(
+                                R.string.settings_account_connected,
+                                uiState.email ?: stringResource(R.string.settings_account_active_fallback)
+                            )
+                        } else {
+                            stringResource(R.string.settings_account_not_signed_in)
+                        },
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        uiState.resolvedBrowserName?.let { "Browser OAuth terpilih: $it" }
-                            ?: "Tidak ditemukan browser non-Chrome tepercaya (install Opera terlebih dahulu).",
+                        uiState.resolvedBrowserName?.let {
+                            stringResource(R.string.settings_browser_selected, it)
+                        } ?: stringResource(R.string.settings_browser_missing),
                         style = MaterialTheme.typography.bodySmall,
                         color = if (uiState.resolvedBrowserName != null) {
                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -107,12 +119,14 @@ fun SettingsScreen(
                             enabled = canLaunchLogin
                         ) {
                             Text(
-                                if (uiState.isSignedIn) "Ganti / Login Ulang"
-                                else "Login via ${uiState.resolvedBrowserName ?: "Opera"}"
+                                if (uiState.isSignedIn) stringResource(R.string.settings_btn_switch_account)
+                                else stringResource(R.string.settings_btn_login_browser, uiState.resolvedBrowserName ?: "Opera")
                             )
                         }
                         if (uiState.isSignedIn) {
-                            OutlinedButton(onClick = { showSignOutDialog = true }) { Text("Keluar") }
+                            OutlinedButton(onClick = { showSignOutDialog = true }) {
+                                Text(stringResource(R.string.settings_btn_sign_out))
+                            }
                         }
                     }
                 }
@@ -120,18 +134,21 @@ fun SettingsScreen(
 
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Konfigurasi OAuth Build-Time", style = MaterialTheme.typography.titleMedium)
+                    Text(stringResource(R.string.settings_oauth_config_title), style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Google Android Client ID: ${uiState.clientId.ifBlank { "(Belum diisi di local.properties)" }}",
+                        stringResource(
+                            R.string.settings_client_id_label,
+                            uiState.clientId.ifBlank { stringResource(R.string.settings_client_id_empty) }
+                        ),
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(
-                        "Redirect scheme manifest: ${uiState.buildRedirectScheme}",
+                        stringResource(R.string.settings_redirect_scheme_label, uiState.buildRedirectScheme),
                         style = MaterialTheme.typography.bodySmall
                     )
                     if (!uiState.isClientIdValid) {
                         Text(
-                            "GOOGLE_CLIENT_ID belum diisi atau formatnya tidak valid saat APK di-build. Isi di local.properties lalu rebuild APK.",
+                            stringResource(R.string.settings_client_id_invalid_warning),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
@@ -147,9 +164,9 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text("Auto-Backup (Opsi B)", style = MaterialTheme.typography.titleMedium)
+                            Text(stringResource(R.string.settings_autobackup_title), style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Sinkronisasi otomatis di latar belakang via WorkManager",
+                                stringResource(R.string.settings_autobackup_subtitle),
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
@@ -166,7 +183,7 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Hanya via Wi-Fi", style = MaterialTheme.typography.bodyMedium)
+                        Text(stringResource(R.string.settings_wifi_only), style = MaterialTheme.typography.bodyMedium)
                         Switch(
                             checked = syncSettings.wifiOnly,
                             onCheckedChange = onToggleWifiOnly
@@ -178,20 +195,20 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Hanya saat mengisi daya", style = MaterialTheme.typography.bodyMedium)
+                        Text(stringResource(R.string.settings_charging_only), style = MaterialTheme.typography.bodyMedium)
                         Switch(
                             checked = syncSettings.requireCharging,
                             onCheckedChange = onToggleRequireCharging
                         )
                     }
 
-                    Text("Interval berkala", style = MaterialTheme.typography.bodySmall)
+                    Text(stringResource(R.string.settings_interval_label), style = MaterialTheme.typography.bodySmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(6L, 12L, 24L).forEach { hours ->
                             FilterChip(
                                 selected = syncSettings.intervalHours == hours,
                                 onClick = { onSelectIntervalHours(hours) },
-                                label = { Text("$hours jam") }
+                                label = { Text(stringResource(R.string.settings_interval_hours, hours)) }
                             )
                         }
                     }
@@ -201,7 +218,7 @@ fun SettingsScreen(
                         enabled = uiState.isSignedIn,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Jalankan Auto-Backup Sekarang")
+                        Text(stringResource(R.string.settings_run_autobackup_now))
                     }
                 }
             }
@@ -214,10 +231,10 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text("Folder yang Dipantau", style = MaterialTheme.typography.titleMedium)
+                            Text(stringResource(R.string.settings_folders_title), style = MaterialTheme.typography.titleMedium)
                             Text(
-                                if (syncSettings.monitorAllFolders) "Semua folder foto & video ikut di-backup"
-                                else "${syncSettings.monitoredFolders.size} folder dipilih",
+                                if (syncSettings.monitorAllFolders) stringResource(R.string.settings_folders_all)
+                                else stringResource(R.string.settings_folders_selected_count, syncSettings.monitoredFolders.size),
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
@@ -230,7 +247,7 @@ fun SettingsScreen(
                     if (!syncSettings.monitorAllFolders) {
                         if (folderChoices.isEmpty()) {
                             Text(
-                                "Belum ada folder terdeteksi. Berikan izin galeri di layar utama terlebih dahulu.",
+                                stringResource(R.string.settings_folders_empty),
                                 style = MaterialTheme.typography.bodySmall
                             )
                         } else {
@@ -252,7 +269,7 @@ fun SettingsScreen(
             }
 
             OutlinedButton(onClick = { showResetDialog = true }, modifier = Modifier.fillMaxWidth()) {
-                Text("Reset Riwayat Sync Lokal")
+                Text(stringResource(R.string.settings_reset_history))
             }
 
             if (!uiState.statusMessage.isNullOrBlank()) {
@@ -265,20 +282,20 @@ fun SettingsScreen(
     if (showSignOutDialog) {
         AlertDialog(
             onDismissRequest = { showSignOutDialog = false },
-            title = { Text("Keluar dari akun?") },
-            text = {
-                Text("Token sesi akan dicabut dan riwayat sync serta peta album lokal akan dibersihkan dari perangkat.")
-            },
+            title = { Text(stringResource(R.string.settings_sign_out_confirm_title)) },
+            text = { Text(stringResource(R.string.settings_sign_out_confirm_body)) },
             confirmButton = {
                 Button(onClick = {
                     showSignOutDialog = false
                     onSignOut()
                 }) {
-                    Text("Keluar")
+                    Text(stringResource(R.string.settings_btn_sign_out))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showSignOutDialog = false }) { Text("Batal") }
+                TextButton(onClick = { showSignOutDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             }
         )
     }
@@ -286,20 +303,20 @@ fun SettingsScreen(
     if (showResetDialog) {
         AlertDialog(
             onDismissRequest = { showResetDialog = false },
-            title = { Text("Reset riwayat sync?") },
-            text = {
-                Text("Daftar status backup dan peta album lokal akan dihapus. File di HP dan di Google Photos tidak dihapus.")
-            },
+            title = { Text(stringResource(R.string.settings_reset_confirm_title)) },
+            text = { Text(stringResource(R.string.settings_reset_confirm_body)) },
             confirmButton = {
                 Button(onClick = {
                     showResetDialog = false
                     onResetHistory()
                 }) {
-                    Text("Lanjutkan")
+                    Text(stringResource(R.string.action_continue))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showResetDialog = false }) { Text("Batal") }
+                TextButton(onClick = { showResetDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             }
         )
     }

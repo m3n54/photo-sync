@@ -26,10 +26,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.Error
-import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -58,10 +54,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.request.videoFrameMillis
+import com.m3n54.photosync.R
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.media.LocalMediaItem
 import java.util.Locale
@@ -88,13 +87,18 @@ fun GalleryScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Personal Photos Sync") },
+                title = { Text(stringResource(R.string.app_name)) },
                 actions = {
                     if (uiState.selectedIds.isNotEmpty()) {
-                        TextButton(onClick = onClearSelection) { Text("Batal (${uiState.selectedIds.size})") }
+                        TextButton(onClick = onClearSelection) {
+                            Text(stringResource(R.string.action_cancel_count, uiState.selectedIds.size))
+                        }
                     }
                     IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Default.Settings, contentDescription = "Pengaturan")
+                        Icon(
+                            Icons.Default.Settings,
+                            contentDescription = stringResource(R.string.action_settings)
+                        )
                     }
                 }
             )
@@ -111,11 +115,15 @@ fun GalleryScreen(
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text("Izinkan akses galeri foto & video untuk mulai mem-backup.")
+                    Text(stringResource(R.string.permission_gallery_prompt))
                     Spacer(Modifier.size(12.dp))
-                    Button(onClick = onRequestPermission) { Text("Berikan Izin Galeri") }
+                    Button(onClick = onRequestPermission) {
+                        Text(stringResource(R.string.permission_grant_gallery))
+                    }
                     Spacer(Modifier.size(8.dp))
-                    OutlinedButton(onClick = onOpenAppSettings) { Text("Buka Pengaturan Aplikasi") }
+                    OutlinedButton(onClick = onOpenAppSettings) {
+                        Text(stringResource(R.string.permission_open_app_settings))
+                    }
                 }
                 return@Scaffold
             }
@@ -130,11 +138,13 @@ fun GalleryScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            "Akses galeri sebagian aktif. Pilih foto tambahan atau beri akses penuh.",
+                            stringResource(R.string.permission_partial_banner),
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f)
                         )
-                        TextButton(onClick = onRequestPermission) { Text("Kelola") }
+                        TextButton(onClick = onRequestPermission) {
+                            Text(stringResource(R.string.action_manage))
+                        }
                     }
                 }
             }
@@ -147,7 +157,7 @@ fun GalleryScreen(
                     FilterChip(
                         selected = uiState.selectedBucket == null,
                         onClick = { onSelectBucket(null) },
-                        label = { Text("Semua") }
+                        label = { Text(stringResource(R.string.bucket_all)) }
                     )
                 }
                 items(uiState.buckets, key = { it }) { bucket ->
@@ -162,14 +172,26 @@ fun GalleryScreen(
             val progress = uiState.syncProgress
             if (progress.isRunning) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    val pctText = if (progress.currentBytesTotal > 0L) {
-                        val pct = ((progress.currentBytesUploaded * 100L) / progress.currentBytesTotal).coerceIn(0L, 100L)
-                        " ($pct%)"
-                    } else ""
-                    Text(
-                        "Mengunggah ${progress.currentIndex}/${progress.totalCount}$pctText: ${progress.currentFileName}",
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    val progressLabel = if (progress.currentBytesTotal > 0L) {
+                        val pct = ((progress.currentBytesUploaded * 100L) / progress.currentBytesTotal)
+                            .coerceIn(0L, 100L)
+                            .toInt()
+                        stringResource(
+                            R.string.sync_progress_uploading_percent,
+                            progress.currentIndex,
+                            progress.totalCount,
+                            pct,
+                            progress.currentFileName
+                        )
+                    } else {
+                        stringResource(
+                            R.string.sync_progress_uploading,
+                            progress.currentIndex,
+                            progress.totalCount,
+                            progress.currentFileName
+                        )
+                    }
+                    Text(progressLabel, style = MaterialTheme.typography.bodySmall)
                     LinearProgressIndicator(
                         progress = { if (progress.totalCount > 0) progress.currentIndex.toFloat() / progress.totalCount else 0f },
                         modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
@@ -186,13 +208,17 @@ fun GalleryScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            "Sesi Google kedaluwarsa. Login ulang via Opera.",
+                            stringResource(R.string.sync_auth_expired_banner),
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f)
                         )
                         Row {
-                            TextButton(onClick = onDismissBackupSummary) { Text("Tutup") }
-                            TextButton(onClick = onOpenSettings) { Text("Login Ulang") }
+                            TextButton(onClick = onDismissBackupSummary) {
+                                Text(stringResource(R.string.action_close))
+                            }
+                            TextButton(onClick = onOpenSettings) {
+                                Text(stringResource(R.string.action_relogin))
+                            }
                         }
                     }
                 }
@@ -206,11 +232,13 @@ fun GalleryScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            "Backup selesai: ${progress.completedCount} berhasil, ${progress.failedCount} gagal",
+                            stringResource(R.string.sync_summary_done, progress.completedCount, progress.failedCount),
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f)
                         )
-                        TextButton(onClick = onDismissBackupSummary) { Text("Tutup") }
+                        TextButton(onClick = onDismissBackupSummary) {
+                            Text(stringResource(R.string.action_close))
+                        }
                     }
                 }
             }
@@ -235,18 +263,29 @@ fun GalleryScreen(
                     enabled = !progress.isRunning && (pendingIds.isNotEmpty() || !isSignedIn),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(
+                        painterResource(R.drawable.ic_cloud_upload),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
                     Spacer(Modifier.width(6.dp))
-                    Text(if (isSignedIn) "Backup (${pendingIds.size})" else "Login Opera Dulu")
+                    Text(
+                        if (isSignedIn) stringResource(R.string.action_backup_count, pendingIds.size)
+                        else stringResource(R.string.action_login_opera_first)
+                    )
                 }
 
                 OutlinedButton(
                     onClick = { showFreeUpDialog = true },
                     enabled = uiState.freeUpEligibleItems.isNotEmpty() && !progress.isRunning
                 ) {
-                    Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(
+                        painterResource(R.drawable.ic_delete_sweep),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
                     Spacer(Modifier.width(6.dp))
-                    Text("Free up (${uiState.freeUpEligibleItems.size})")
+                    Text(stringResource(R.string.action_free_up_count, uiState.freeUpEligibleItems.size))
                 }
             }
 
@@ -291,26 +330,23 @@ fun GalleryScreen(
     }
 
     if (showFreeUpDialog) {
-        val mb = uiState.freeUpBytes / (1024.0 * 1024.0)
+        val mb = String.format(Locale.US, "%.1f", uiState.freeUpBytes / (1024.0 * 1024.0))
         AlertDialog(
             onDismissRequest = { showFreeUpDialog = false },
-            title = { Text("Free up space") },
-            text = {
-                Text(
-                    "Hapus ${uiState.freeUpEligibleItems.size} file (${String.format(Locale.US, "%.1f", mb)} MB) dari memori HP? " +
-                        "Hanya file yang sudah terkonfirmasi sukses ter-backup ke Google Photos yang akan dihapus."
-                )
-            },
+            title = { Text(stringResource(R.string.free_up_dialog_title)) },
+            text = { Text(stringResource(R.string.free_up_dialog_message, uiState.freeUpEligibleItems.size, mb)) },
             confirmButton = {
                 Button(onClick = {
                     showFreeUpDialog = false
                     onFreeUpSpace(uiState.freeUpEligibleItems)
                 }) {
-                    Text("Lanjutkan")
+                    Text(stringResource(R.string.action_continue))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showFreeUpDialog = false }) { Text("Batal") }
+                TextButton(onClick = { showFreeUpDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             }
         )
     }
@@ -351,8 +387,8 @@ private fun MediaGridTile(
         )
         if (entry.media.isVideo) {
             Icon(
-                imageVector = Icons.Default.PlayCircle,
-                contentDescription = "Video",
+                painter = painterResource(R.drawable.ic_play_circle),
+                contentDescription = stringResource(R.string.label_video),
                 tint = Color.White,
                 modifier = Modifier.align(Alignment.Center).size(32.dp)
             )
@@ -373,7 +409,7 @@ private fun MediaGridTile(
             }
             SyncStatus.SYNCED -> Icon(
                 Icons.Default.CheckCircle,
-                contentDescription = "Tersimpan",
+                contentDescription = stringResource(R.string.status_synced),
                 tint = Color(0xFF10B981),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -382,8 +418,8 @@ private fun MediaGridTile(
                     .size(18.dp)
             )
             SyncStatus.FAILED -> Icon(
-                Icons.Default.Error,
-                contentDescription = "Gagal",
+                painter = painterResource(R.drawable.ic_error),
+                contentDescription = stringResource(R.string.status_failed),
                 tint = Color(0xFFEF4444),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)

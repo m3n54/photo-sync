@@ -1,3 +1,83 @@
 <resources>
     <string name="app_name">Personal Photos Sync</string>
+    <string name="action_back">Kembali</string>
+    <string name="action_settings">Pengaturan</string>
+    <string name="action_cancel">Batal</string>
+    <string name="action_cancel_count">Batal (%1$d)</string>
+    <string name="action_continue">Lanjutkan</string>
+    <string name="action_close">Tutup</string>
+    <string name="action_delete">Hapus</string>
+    <string name="action_manage">Kelola</string>
+    <string name="action_relogin">Login Ulang</string>
+    <string name="action_backup_count">Backup (%1$d)</string>
+    <string name="action_free_up_count">Free up (%1$d)</string>
+    <string name="action_login_opera_first">Login Opera Dulu</string>
+
+    <string name="permission_gallery_prompt">Izinkan akses galeri foto &amp; video untuk mulai mem-backup.</string>
+    <string name="permission_grant_gallery">Berikan Izin Galeri</string>
+    <string name="permission_open_app_settings">Buka Pengaturan Aplikasi</string>
+    <string name="permission_partial_banner">Akses galeri sebagian aktif. Pilih foto tambahan atau beri akses penuh.</string>
+
+    <string name="bucket_all">Semua</string>
+    <string name="status_pending">Belum di-backup</string>
+    <string name="status_uploading">Mengunggah</string>
+    <string name="status_synced">Tersimpan</string>
+    <string name="status_failed">Gagal</string>
+    <string name="status_local_deleted">Dihapus dari HP</string>
+    <string name="label_video">Video</string>
+
+    <string name="sync_progress_uploading">Mengunggah %1$d/%2$d: %3$s</string>
+    <string name="sync_progress_uploading_percent">Mengunggah %1$d/%2$d (%3$d%%): %4$s</string>
+    <string name="sync_auth_expired_banner">Sesi Google kedaluwarsa. Login ulang via Opera.</string>
+    <string name="sync_summary_done">Backup selesai: %1$d berhasil, %2$d gagal</string>
+
+    <string name="free_up_dialog_title">Free up space</string>
+    <string name="free_up_dialog_message">Hapus %1$d file (%2$s MB) dari memori HP? Hanya file yang sudah terkonfirmasi sukses ter-backup ke Google Photos yang akan dihapus.</string>
+    <string name="viewer_delete_local">Hapus Lokal</string>
+    <string name="viewer_delete_confirm_title">Hapus salinan lokal?</string>
+    <string name="viewer_delete_confirm_body">File %1$s akan dihapus dari penyimpanan HP karena sudah tersimpan di Google Photos.</string>
+    <string name="viewer_backup">Backup</string>
+    <string name="viewer_uploading">Mengunggah...</string>
+    <string name="viewer_sync_running">Backup Berjalan...</string>
+    <string name="viewer_login_first">Login Dulu</string>
+
+    <string name="settings_title">Pengaturan &amp; Akun</string>
+    <string name="settings_account_title">Akun Google Pribadi (5 TB)</string>
+    <string name="settings_account_connected">Terhubung: %1$s</string>
+    <string name="settings_account_active_fallback">Akun aktif</string>
+    <string name="settings_account_not_signed_in">Belum login (OAuth akan dibuka lewat browser non-Chrome tepercaya)</string>
+    <string name="settings_browser_selected">Browser OAuth terpilih: %1$s</string>
+    <string name="settings_browser_missing">Tidak ditemukan browser non-Chrome tepercaya (install Opera terlebih dahulu).</string>
+    <string name="settings_btn_switch_account">Ganti / Login Ulang</string>
+    <string name="settings_btn_login_browser">Login via %1$s</string>
+    <string name="settings_btn_sign_out">Keluar</string>
+    <string name="settings_sign_out_confirm_title">Keluar dari akun?</string>
+    <string name="settings_sign_out_confirm_body">Token sesi akan dicabut dan riwayat sync serta peta album lokal akan dibersihkan dari perangkat.</string>
+
+    <string name="settings_oauth_config_title">Konfigurasi OAuth Build-Time</string>
+    <string name="settings_client_id_label">Google Android Client ID: %1$s</string>
+    <string name="settings_client_id_empty">(Belum diisi di local.properties)</string>
+    <string name="settings_redirect_scheme_label">Redirect scheme manifest: %1$s</string>
+    <string name="settings_client_id_invalid_warning">GOOGLE_CLIENT_ID belum diisi atau formatnya tidak valid saat APK di-build. Isi di local.properties lalu rebuild APK.</string>
+
+    <string name="settings_autobackup_title">Auto-Backup (Opsi B)</string>
+    <string name="settings_autobackup_subtitle">Sinkronisasi otomatis di latar belakang via WorkManager</string>
+    <string name="settings_wifi_only">Hanya via Wi-Fi</string>
+    <string name="settings_charging_only">Hanya saat mengisi daya</string>
+    <string name="settings_interval_label">Interval berkala</string>
+    <string name="settings_interval_hours">%1$d jam</string>
+    <string name="settings_run_autobackup_now">Jalankan Auto-Backup Sekarang</string>
+
+    <string name="settings_folders_title">Folder yang Dipantau</string>
+    <string name="settings_folders_all">Semua folder foto &amp; video ikut di-backup</string>
+    <string name="settings_folders_selected_count">%1$d folder dipilih</string>
+    <string name="settings_folders_empty">Belum ada folder terdeteksi. Berikan izin galeri di layar utama terlebih dahulu.</string>
+    <string name="settings_reset_history">Reset Riwayat Sync Lokal</string>
+    <string name="settings_reset_confirm_title">Reset riwayat sync?</string>
+    <string name="settings_reset_confirm_body">Daftar status backup dan peta album lokal akan dihapus. File di HP dan di Google Photos tidak dihapus.</string>
+
+    <string name="notif_channel_name">Progres Backup Foto</string>
+    <string name="notif_preparing">Menyiapkan backup...</string>
+    <string name="notif_auth_expired">Sesi login kedaluwarsa. Buka app untuk login ulang via Opera.</string>
+    <string name="notif_finished">Selesai: %1$d berhasil, %2$d gagal</string>
 </resources>

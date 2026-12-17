@@ -3,6 +3,7 @@ package com.m3n54.photosync.service
 import android.app.Notification
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.m3n54.photosync.R
 import com.m3n54.photosync.domain.SyncProgress
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -62,5 +63,61 @@ class BackupNotificationHelperTest {
             isRunning = true
         )
         assertFalse((notification.flags and Notification.FLAG_ONGOING_EVENT) == 0)
+        assertEquals(R.drawable.ic_stat_backup, notification.smallIcon.resId)
+    }
+
+    @Test
+    fun formatProgressTextWithContextUsesLocalizedStringResources() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+
+        val uploadingWithPct = SyncProgress(
+            isRunning = true,
+            currentIndex = 2,
+            totalCount = 5,
+            currentFileName = "IMG_2.jpg",
+            currentBytesUploaded = 25L,
+            currentBytesTotal = 100L
+        )
+        assertEquals(
+            "Mengunggah 2/5 (25%): IMG_2.jpg",
+            BackupNotificationHelper.formatProgressText(context, uploadingWithPct)
+        )
+
+        val uploadingNoBytes = SyncProgress(
+            isRunning = true,
+            currentIndex = 1,
+            totalCount = 4,
+            currentFileName = "IMG_1.jpg"
+        )
+        assertEquals(
+            "Mengunggah 1/4: IMG_1.jpg",
+            BackupNotificationHelper.formatProgressText(context, uploadingNoBytes)
+        )
+
+        val authExpired = SyncProgress(isRunning = false, authRequired = true)
+        assertEquals(
+            context.getString(R.string.notif_auth_expired),
+            BackupNotificationHelper.formatProgressText(context, authExpired)
+        )
+
+        val finished = SyncProgress(isRunning = false, completedCount = 3, failedCount = 1)
+        assertEquals(
+            "Selesai: 3 berhasil, 1 gagal",
+            BackupNotificationHelper.formatProgressText(context, finished)
+        )
+    }
+
+    @Test
+    fun launcherIconsAndVectorDrawablesAndIndonesianStringsResolve() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assertNotNull(context.getDrawable(R.mipmap.ic_launcher))
+        assertNotNull(context.getDrawable(R.mipmap.ic_launcher_round))
+        assertNotNull(context.getDrawable(R.drawable.ic_stat_backup))
+        assertNotNull(context.getDrawable(R.drawable.ic_cloud_upload))
+        assertNotNull(context.getDrawable(R.drawable.ic_delete_sweep))
+        assertNotNull(context.getDrawable(R.drawable.ic_error))
+        assertNotNull(context.getDrawable(R.drawable.ic_play_circle))
+        assertEquals("Pengaturan & Akun", context.getString(R.string.settings_title))
+        assertEquals("Progres Backup Foto", context.getString(R.string.notif_channel_name))
     }
 }

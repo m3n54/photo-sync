@@ -9,14 +9,16 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -50,6 +52,8 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -60,6 +64,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.m3n54.photosync.R
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.media.LocalMediaItem
 import com.m3n54.photosync.ui.gallery.MediaItemWithStatus
@@ -99,7 +104,11 @@ fun MediaViewerScreen(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Black.copy(alpha = 0.6f)),
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Kembali", tint = Color.White)
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.action_back),
+                            tint = Color.White
+                        )
                     }
                 },
                 title = {
@@ -138,7 +147,7 @@ fun MediaViewerScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "${current.media.bucketName} • ${formatStatusLabel(current.status)}",
+                            text = "${current.media.bucketName} • ${localizedStatusLabel(current.status)}",
                             color = Color.LightGray,
                             modifier = Modifier.weight(1f)
                         )
@@ -147,7 +156,8 @@ fun MediaViewerScreen(
                                 SyncStatus.SYNCED -> {
                                     OutlinedButton(onClick = { itemPendingDelete = current.media }) {
                                         Icon(Icons.Default.Delete, contentDescription = null)
-                                        Text(" Hapus Lokal")
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(stringResource(R.string.viewer_delete_local))
                                     }
                                 }
                                 SyncStatus.LOCAL_DELETED -> Unit
@@ -160,13 +170,18 @@ fun MediaViewerScreen(
                                             else onRequireSignIn()
                                         }
                                     ) {
-                                        Icon(Icons.Default.CloudUpload, contentDescription = null)
+                                        Icon(
+                                            painterResource(R.drawable.ic_cloud_upload),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
                                         Text(
                                             when {
-                                                current.status == SyncStatus.UPLOADING -> " Mengunggah..."
-                                                isSyncRunning -> " Backup Berjalan..."
-                                                isSignedIn -> " Backup"
-                                                else -> " Login Dulu"
+                                                current.status == SyncStatus.UPLOADING -> stringResource(R.string.viewer_uploading)
+                                                isSyncRunning -> stringResource(R.string.viewer_sync_running)
+                                                isSignedIn -> stringResource(R.string.viewer_backup)
+                                                else -> stringResource(R.string.viewer_login_first)
                                             }
                                         )
                                     }
@@ -196,9 +211,9 @@ fun MediaViewerScreen(
     itemPendingDelete?.let { candidate ->
         AlertDialog(
             onDismissRequest = { itemPendingDelete = null },
-            title = { Text("Hapus salinan lokal?") },
+            title = { Text(stringResource(R.string.viewer_delete_confirm_title)) },
             text = {
-                Text("File ${candidate.displayName} akan dihapus dari penyimpanan HP karena sudah tersimpan di Google Photos.")
+                Text(stringResource(R.string.viewer_delete_confirm_body, candidate.displayName))
             },
             confirmButton = {
                 Button(onClick = {
@@ -206,22 +221,25 @@ fun MediaViewerScreen(
                     itemPendingDelete = null
                     onDeleteSingle(target)
                 }) {
-                    Text("Hapus")
+                    Text(stringResource(R.string.action_delete))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { itemPendingDelete = null }) { Text("Batal") }
+                TextButton(onClick = { itemPendingDelete = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             }
         )
     }
 }
 
-private fun formatStatusLabel(status: SyncStatus): String = when (status) {
-    SyncStatus.PENDING -> "Belum di-backup"
-    SyncStatus.UPLOADING -> "Mengunggah"
-    SyncStatus.SYNCED -> "Tersimpan"
-    SyncStatus.FAILED -> "Gagal"
-    SyncStatus.LOCAL_DELETED -> "Dihapus dari HP"
+@Composable
+private fun localizedStatusLabel(status: SyncStatus): String = when (status) {
+    SyncStatus.PENDING -> stringResource(R.string.status_pending)
+    SyncStatus.UPLOADING -> stringResource(R.string.status_uploading)
+    SyncStatus.SYNCED -> stringResource(R.string.status_synced)
+    SyncStatus.FAILED -> stringResource(R.string.status_failed)
+    SyncStatus.LOCAL_DELETED -> stringResource(R.string.status_local_deleted)
 }
 
 @Composable
