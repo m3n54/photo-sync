@@ -2,28 +2,53 @@ package com.m3n54.photosync.domain
 
 import com.m3n54.photosync.data.local.FolderAlbumDao
 import com.m3n54.photosync.data.local.FolderAlbumEntity
-import com.m3n54.photosync.data.remote.PhotosApiClient
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class AlbumResolver(
     private val folderAlbumDao: FolderAlbumDao,
-    private val apiClient: PhotosApiClient
+    private val apiClient: PhotosRemoteGateway
 ) {
-    suspend fun resolveOrCreateAlbumId(accessToken: String, bucketName: String): String {
+    private val mutex = Mutex()
+    private val remoteTitleToIdCache = mutableMapOf<String, String>()
+    private var fetchedRemoteList = false
+
+    suspend fun resolveOrCreateAlbumId(accessToken: String, bucketName: String): String = mutex.withLock {
         val cached = folderAlbumDao.getByBucket(bucketName)
         if (cached != null) return cached.googleAlbumId
 
-        val existing = apiClient.listAppAlbums(accessToken)
-            .firstOrNull { it.title.equals(bucketName, ignoreCase = false) }
-        val target = existing ?: apiClient.createAlbum(accessToken, bucketName)
+        if (!fetchedRemoteList) {
+            val remoteAlbums = apiClient.listAppAlbums(accessToken)
+            for (album in remoteAlbums) {
+                val title = album.title?.takeIf { it.isNotBlank() } ?: continue
+                remoteTitleToIdCache.putIfAbsent(title, album.id)
+            }
+            fetchedRemoteList = true
+        }
+
+        val existingId = remoteTitleToIdCache[bucketName]
+        val resolvedId = if (existingId != null) {
+            existingId
+        } else {
+            val created = apiClient.createAlbum(accessToken, bucketName)
+            remoteTitleToIdCache[bucketName] = created.id
+            created.id
+        }
 
         folderAlbumDao.upsert(
             FolderAlbumEntity(
                 bucketName = bucketName,
-                googleAlbumId = target.id,
-                albumTitle = target.title ?: bucketName,
+                googleAlbumId = resolvedId,
+                albumTitle = bucketName,
                 createdAt = System.currentTimeMillis()
             )
         )
-        return target.id
+        resolvedId
+    }
+
+    suspend fun evictBucket(bucketName: String) = mutex.withLock {
+        folderAlbumDao.deleteByBucket(bucketName)
+        remoteTitleToIdCache.remove(bucketName)
+        fetchedRemoteList = false
     }
 }

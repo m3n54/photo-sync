@@ -1,30 +1,37 @@
 package com.m3n54.photosync.domain
 
-import com.m3n54.photosync.domain.AuthExpiredException
 import com.m3n54.photosync.data.local.SyncItemDao
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedItemEntity
 import com.m3n54.photosync.data.media.LocalMediaItem
-import com.m3n54.photosync.data.remote.PhotosApiClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 data class SyncProgress(
     val isRunning: Boolean = false,
     val currentIndex: Int = 0,
     val totalCount: Int = 0,
     val currentFileName: String = "",
+    val currentBytesUploaded: Long = 0L,
+    val currentBytesTotal: Long = 0L,
     val completedCount: Int = 0,
     val failedCount: Int = 0,
     val authRequired: Boolean = false
 )
 
 class SyncEngine(
-    private val tokenProvider: suspend (suspend (String) -> Unit) -> Unit,
+    private val tokenProvider: AuthTokenProvider,
     private val syncItemDao: SyncItemDao,
     private val albumResolver: AlbumResolver,
-    private val apiClient: PhotosApiClient,
+    private val apiClient: PhotosRemoteGateway,
     private val retryPolicy: RetryPolicy = RetryPolicy()
 ) {
-    private data class UploadedEntry(val item: LocalMediaItem, val uploadToken: String)
+    private data class UploadedEntry(
+        val item: LocalMediaItem,
+        val uploadToken: String,
+        val contentSha256: String
+    )
 
     suspend fun syncItems(
         items: List<LocalMediaItem>,
@@ -34,148 +41,248 @@ class SyncEngine(
 
         var completed = 0
         var failed = 0
-        val uploaded = mutableListOf<UploadedEntry>()
+        var processedIndex = 0
+        var authRequired = false
+        val inFlightItems = linkedMapOf<Long, LocalMediaItem>()
 
         try {
-            items.forEachIndexed { index, item ->
-                onProgress(
-                    SyncProgress(
-                        isRunning = true,
-                        currentIndex = index + 1,
-                        totalCount = items.size,
-                        currentFileName = item.displayName,
-                        completedCount = completed,
-                        failedCount = failed
-                    )
-                )
-                upsertStatus(item, SyncStatus.UPLOADING, null, null, null)
-
+            val groupedByBucket = items.groupBy { it.bucketName }
+            for ((bucketName, bucketItems) in groupedByBucket) {
+                var albumId: String? = null
                 try {
-                    var uploadToken = ""
-                    retryPolicy.execute {
-                        tokenProvider { token ->
-                            uploadToken = apiClient.uploadResumable(
-                                accessToken = token,
-                                contentUri = item.contentUri,
-                                fileName = item.displayName,
-                                mimeType = item.mimeType,
-                                sizeBytes = item.sizeBytes
-                            ).uploadToken
+                    albumId = retryPolicy.execute {
+                        tokenProvider.withFreshAccessToken { token ->
+                            albumResolver.resolveOrCreateAlbumId(token, bucketName)
                         }
                     }
-                    uploaded.add(UploadedEntry(item, uploadToken))
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (authEx: AuthExpiredException) {
-                    upsertStatus(item, SyncStatus.PENDING, null, null, authEx.message)
+                    authRequired = true
                     throw authEx
                 } catch (err: Exception) {
-                    failed++
-                    upsertStatus(item, SyncStatus.FAILED, null, null, err.message ?: "Upload gagal")
-                }
-            }
-
-            val byBucket = uploaded.groupBy { it.item.bucketName }
-            for ((bucketName, entries) in byBucket) {
-                var albumId = ""
-                retryPolicy.execute {
-                    tokenProvider { token ->
-                        albumId = albumResolver.resolveOrCreateAlbumId(token, bucketName)
+                    val entities = bucketItems.map { item ->
+                        processedIndex++
+                        failed++
+                        entity(item, SyncStatus.FAILED, null, null, err.message ?: "Gagal menyiapkan album", null)
                     }
+                    syncItemDao.upsertAll(entities)
+                    continue
                 }
 
-                for (chunk in entries.chunked(50)) {
+                for (chunk in bucketItems.chunked(MAX_BATCH_SIZE)) {
+                    val uploadedChunk = mutableListOf<UploadedEntry>()
+                    val uploadingEntities = chunk.map { item ->
+                        inFlightItems[item.mediaStoreId] = item
+                        entity(item, SyncStatus.UPLOADING, null, albumId, null, null)
+                    }
+                    syncItemDao.upsertAll(uploadingEntities)
+
+                    val failedUploadEntities = mutableListOf<SyncedItemEntity>()
+                    for (item in chunk) {
+                        processedIndex++
+                        var lastEmitMs = 0L
+                        onProgress(
+                            SyncProgress(
+                                isRunning = true,
+                                currentIndex = processedIndex,
+                                totalCount = items.size,
+                                currentFileName = item.displayName,
+                                currentBytesUploaded = 0L,
+                                currentBytesTotal = item.sizeBytes,
+                                completedCount = completed,
+                                failedCount = failed
+                            )
+                        )
+                        try {
+                            var uploadResult: UploadResult? = null
+                            retryPolicy.execute {
+                                tokenProvider.withFreshAccessToken { token ->
+                                    uploadResult = apiClient.uploadResumable(
+                                        accessToken = token,
+                                        contentUri = item.contentUri,
+                                        fileName = item.displayName,
+                                        mimeType = item.mimeType,
+                                        sizeBytes = item.sizeBytes
+                                    ) { uploadedBytes, totalBytes ->
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastEmitMs >= PROGRESS_THROTTLE_MS || uploadedBytes >= totalBytes) {
+                                            lastEmitMs = now
+                                            onProgress(
+                                                SyncProgress(
+                                                    isRunning = true,
+                                                    currentIndex = processedIndex,
+                                                    totalCount = items.size,
+                                                    currentFileName = item.displayName,
+                                                    currentBytesUploaded = uploadedBytes,
+                                                    currentBytesTotal = totalBytes,
+                                                    completedCount = completed,
+                                                    failedCount = failed
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            val result = uploadResult ?: throw IllegalStateException("Upload token kosong")
+                            uploadedChunk.add(UploadedEntry(item, result.uploadToken, result.contentSha256))
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (authEx: AuthExpiredException) {
+                            authRequired = true
+                            throw authEx
+                        } catch (err: Exception) {
+                            failed++
+                            inFlightItems.remove(item.mediaStoreId)
+                            failedUploadEntities.add(
+                                entity(item, SyncStatus.FAILED, null, albumId, err.message ?: "Upload gagal", null)
+                            )
+                        }
+                    }
+                    if (failedUploadEntities.isNotEmpty()) {
+                        syncItemDao.upsertAll(failedUploadEntities)
+                    }
+
+                    if (uploadedChunk.isEmpty()) continue
+
                     try {
-                        var results = emptyList<BatchCreateOutcome>()
-                        retryPolicy.execute {
-                            tokenProvider { token ->
-                                results = apiClient.batchCreateMediaItems(
-                                    accessToken = token,
-                                    albumId = albumId,
-                                    items = chunk.map { BatchUploadItem(it.item.displayName, it.uploadToken) }
-                                )
+                        var activeAlbumId = albumId!!
+                        val outcomes = try {
+                            batchCreateWithRetry(activeAlbumId, uploadedChunk)
+                        } catch (httpEx: HttpApiException) {
+                            if (httpEx.statusCode in listOf(400, 403, 404)) {
+                                albumResolver.evictBucket(bucketName)
+                                activeAlbumId = retryPolicy.execute {
+                                    tokenProvider.withFreshAccessToken { token ->
+                                        albumResolver.resolveOrCreateAlbumId(token, bucketName)
+                                    }
+                                }
+                                albumId = activeAlbumId
+                                batchCreateWithRetry(activeAlbumId, uploadedChunk)
+                            } else {
+                                throw httpEx
                             }
                         }
 
-                        chunk.forEachIndexed { idx, entry ->
-                            val res = results.getOrNull(idx)
-                            val ok = res?.success == true
-                            if (ok) {
+                        val outcomeByToken = outcomes.mapNotNull { outcome ->
+                            outcome.uploadToken?.let { it to outcome }
+                        }.toMap()
+
+                        val committedEntities = uploadedChunk.mapIndexed { idx, entry ->
+                            inFlightItems.remove(entry.item.mediaStoreId)
+                            val res = outcomeByToken[entry.uploadToken] ?: outcomes.getOrNull(idx)
+                            val mediaId = res?.mediaItemId?.takeIf { it.isNotBlank() }
+                            if (res?.success == true && mediaId != null) {
                                 completed++
-                                upsertStatus(
-                                    entry.item,
-                                    SyncStatus.SYNCED,
-                                    res?.mediaItemId,
-                                    albumId,
-                                    null
+                                entity(
+                                    item = entry.item,
+                                    status = SyncStatus.SYNCED,
+                                    googleMediaId = mediaId,
+                                    googleAlbumId = activeAlbumId,
+                                    error = null,
+                                    contentSha256 = entry.contentSha256
                                 )
                             } else {
                                 failed++
-                                upsertStatus(
-                                    entry.item,
-                                    SyncStatus.FAILED,
-                                    null,
-                                    albumId,
-                                    res?.errorMessage ?: "batchCreate ditolak"
+                                entity(
+                                    item = entry.item,
+                                    status = SyncStatus.FAILED,
+                                    googleMediaId = null,
+                                    googleAlbumId = activeAlbumId,
+                                    error = res?.errorMessage ?: "batchCreate ditolak",
+                                    contentSha256 = null
                                 )
                             }
                         }
+                        syncItemDao.upsertAll(committedEntities)
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (authEx: AuthExpiredException) {
-                        chunk.forEach { upsertStatus(it.item, SyncStatus.PENDING, null, null, authEx.message) }
+                        authRequired = true
                         throw authEx
                     } catch (err: Exception) {
-                        chunk.forEach {
+                        val failedEntities = uploadedChunk.map { entry ->
                             failed++
-                            upsertStatus(it.item, SyncStatus.FAILED, null, albumId, err.message)
+                            inFlightItems.remove(entry.item.mediaStoreId)
+                            entity(
+                                entry.item,
+                                SyncStatus.FAILED,
+                                null,
+                                albumId,
+                                err.message ?: "batchCreate gagal",
+                                null
+                            )
                         }
+                        syncItemDao.upsertAll(failedEntities)
                     }
                 }
             }
-
-            onProgress(
-                SyncProgress(
-                    isRunning = false,
-                    currentIndex = items.size,
-                    totalCount = items.size,
-                    currentFileName = "",
-                    completedCount = completed,
-                    failedCount = failed,
-                    authRequired = false
-                )
-            )
         } catch (_: AuthExpiredException) {
-            onProgress(
-                SyncProgress(
-                    isRunning = false,
-                    currentIndex = completed + failed,
-                    totalCount = items.size,
-                    currentFileName = "",
-                    completedCount = completed,
-                    failedCount = failed,
-                    authRequired = true
+            authRequired = true
+        } finally {
+            withContext(NonCancellable) {
+                if (inFlightItems.isNotEmpty()) {
+                    val reverted = inFlightItems.values.map { item ->
+                        entity(item, SyncStatus.PENDING, null, null, null, null)
+                    }
+                    syncItemDao.upsertAll(reverted)
+                    inFlightItems.clear()
+                }
+                onProgress(
+                    SyncProgress(
+                        isRunning = false,
+                        currentIndex = completed + failed,
+                        totalCount = items.size,
+                        currentFileName = "",
+                        currentBytesUploaded = 0L,
+                        currentBytesTotal = 0L,
+                        completedCount = completed,
+                        failedCount = failed,
+                        authRequired = authRequired
+                    )
                 )
-            )
+            }
         }
     }
 
-    private suspend fun upsertStatus(
+    private suspend fun batchCreateWithRetry(
+        albumId: String,
+        entries: List<UploadedEntry>
+    ): List<BatchCreateOutcome> {
+        return retryPolicy.execute {
+            tokenProvider.withFreshAccessToken { token ->
+                apiClient.batchCreateMediaItems(
+                    accessToken = token,
+                    albumId = albumId,
+                    items = entries.map { BatchUploadItem(it.item.displayName, it.uploadToken) }
+                )
+            }
+        }
+    }
+
+    private fun entity(
         item: LocalMediaItem,
         status: SyncStatus,
         googleMediaId: String?,
         googleAlbumId: String?,
-        error: String?
-    ) {
-        syncItemDao.upsert(
-            SyncedItemEntity(
-                mediaStoreId = item.mediaStoreId,
-                fingerprint = item.fingerprint,
-                bucketName = item.bucketName,
-                mimeType = item.mimeType,
-                sizeBytes = item.sizeBytes,
-                status = status,
-                googleMediaItemId = googleMediaId,
-                googleAlbumId = googleAlbumId,
-                errorMessage = error,
-                updatedAt = System.currentTimeMillis()
-            )
-        )
+        error: String?,
+        contentSha256: String?
+    ): SyncedItemEntity = SyncedItemEntity(
+        mediaStoreId = item.mediaStoreId,
+        fingerprint = item.fingerprint,
+        bucketName = item.bucketName,
+        mimeType = item.mimeType,
+        sizeBytes = item.sizeBytes,
+        status = status,
+        googleMediaItemId = googleMediaId,
+        googleAlbumId = googleAlbumId,
+        errorMessage = error,
+        updatedAt = System.currentTimeMillis(),
+        contentSha256 = contentSha256
+    )
+
+    private companion object {
+        const val MAX_BATCH_SIZE = 50
+        const val PROGRESS_THROTTLE_MS = 250L
     }
 }

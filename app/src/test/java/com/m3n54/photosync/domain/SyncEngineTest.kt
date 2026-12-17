@@ -3,16 +3,16 @@ package com.m3n54.photosync.domain
 import android.net.Uri
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.m3n54.photosync.data.local.FolderAlbumEntity
 import com.m3n54.photosync.data.local.SyncDatabase
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.media.LocalMediaItem
-import com.m3n54.photosync.data.remote.PhotosApiClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
-import okhttp3.OkHttpClient
-import okhttp3.mockwebserver.MockResponse
-import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -22,7 +22,6 @@ import org.robolectric.RobolectricTestRunner
 class SyncEngineTest {
 
     private lateinit var db: SyncDatabase
-    private lateinit var server: MockWebServer
 
     @Before
     fun setup() {
@@ -30,70 +29,210 @@ class SyncEngineTest {
             ApplicationProvider.getApplicationContext(),
             SyncDatabase::class.java
         ).allowMainThreadQueries().build()
-        server = MockWebServer()
-        server.start()
     }
 
     @After
     fun teardown() {
         db.close()
-        server.shutdown()
+    }
+
+    private fun items(count: Int, bucket: String = "Camera") = (1L..count.toLong()).map { idx ->
+        LocalMediaItem(
+            mediaStoreId = idx,
+            contentUri = Uri.parse("content://media/$idx"),
+            displayName = "IMG_$idx.jpg",
+            bucketName = bucket,
+            mimeType = "image/jpeg",
+            sizeBytes = 100L,
+            dateTakenMillis = 1700000000000L + idx,
+            dateModifiedSec = 1700000000L,
+            isVideo = false
+        )
+    }
+
+    private val passThroughTokens = object : AuthTokenProvider {
+        override suspend fun <T> withFreshAccessToken(block: suspend (String) -> T): T = block("tok")
     }
 
     @Test
-    fun chunksBatchCreateByMax50ItemsAndRecordsSyncedStatus() = runTest {
-        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val tempFile = java.io.File(context.cacheDir, "sample.jpg").apply {
-            writeBytes(byteArrayOf(1, 2, 3, 4))
-        }
-        val items = (1L..52L).map { idx ->
-            LocalMediaItem(
-                mediaStoreId = idx,
-                contentUri = Uri.fromFile(tempFile),
-                displayName = "IMG_$idx.jpg",
-                bucketName = "Camera",
-                mimeType = "image/jpeg",
-                sizeBytes = 4L,
-                dateTakenMillis = 1700000000000L + idx,
-                dateModifiedSec = 1700000000L,
-                isVideo = false
-            )
+    fun commitsIncrementallyByMax50ItemsAndRecordsContentSha256() = runTest {
+        val batchSizes = mutableListOf<Int>()
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ): UploadResult = UploadResult("tok-$fileName", "sha-$fileName")
+
+            override suspend fun listAppAlbums(accessToken: String) =
+                listOf(RemoteAlbumInfo("alb-cam", "Camera"))
+
+            override suspend fun createAlbum(accessToken: String, title: String) =
+                RemoteAlbumInfo("alb-cam", title)
+
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> {
+                batchSizes.add(items.size)
+                return items.map { BatchCreateOutcome(it.uploadToken, true, "m-${it.uploadToken}", null) }
+            }
         }
 
-        val base = server.url("/").toString().trimEnd('/')
-        // 52 resumable uploads (start + finalize each)
-        repeat(52) { idx ->
-            server.enqueue(MockResponse().setResponseCode(200).addHeader("X-Goog-Upload-URL", "$base/up/$idx"))
-            server.enqueue(MockResponse().setResponseCode(200).setBody("tok-$idx"))
-        }
-        // Album lookup + create
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"albums":[]}"""))
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"id":"alb-cam","title":"Camera"}"""))
-        // Batch 1 (50 items) + Batch 2 (2 items)
-        val batch1Results = (0 until 50).joinToString(",") {
-            """{"uploadToken":"tok-$it","status":{"message":"Success"},"mediaItem":{"id":"m-$it"}}"""
-        }
-        val batch2Results = (50 until 52).joinToString(",") {
-            """{"uploadToken":"tok-$it","status":{"message":"Success"},"mediaItem":{"id":"m-$it"}}"""
-        }
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"newMediaItemResults":[$batch1Results]}"""))
-        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"newMediaItemResults":[$batch2Results]}"""))
-
-        val apiClient = PhotosApiClient(OkHttpClient(), context.contentResolver, base)
-        val resolver = AlbumResolver(db.folderAlbumDao(), apiClient)
         val engine = SyncEngine(
-            tokenProvider = { block -> block("fake-access-token") },
+            tokenProvider = passThroughTokens,
             syncItemDao = db.syncItemDao(),
-            albumResolver = resolver,
-            apiClient = apiClient,
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
             retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L)
         )
 
         var lastProgress = SyncProgress()
-        engine.syncItems(items) { lastProgress = it }
+        engine.syncItems(items(52)) { lastProgress = it }
 
+        assertEquals(listOf(50, 2), batchSizes)
         assertEquals(52, lastProgress.completedCount)
-        assertEquals(0, lastProgress.failedCount)
-        assertEquals(52, db.syncItemDao().getByStatus(SyncStatus.SYNCED).size)
+        assertFalse(lastProgress.isRunning)
+        val synced = db.syncItemDao().getByStatus(SyncStatus.SYNCED)
+        assertEquals(52, synced.size)
+        assertEquals("sha-IMG_1.jpg", synced.first { it.mediaStoreId == 1L }.contentSha256)
+    }
+
+    @Test
+    fun authExpiredRevertsUncommittedUploadingItemsToPendingAndMarksAuthRequired() = runTest {
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ): UploadResult {
+                if (fileName == "IMG_2.jpg") throw AuthExpiredException("expired")
+                return UploadResult("tok-$fileName", "sha-$fileName")
+            }
+
+            override suspend fun listAppAlbums(accessToken: String) = listOf(RemoteAlbumInfo("alb", "Camera"))
+            override suspend fun createAlbum(accessToken: String, title: String) = RemoteAlbumInfo("alb", title)
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ) = emptyList<BatchCreateOutcome>()
+        }
+
+        val engine = SyncEngine(
+            tokenProvider = passThroughTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L)
+        )
+
+        var lastProgress = SyncProgress()
+        engine.syncItems(items(2)) { lastProgress = it }
+
+        assertTrue(lastProgress.authRequired)
+        assertFalse(lastProgress.isRunning)
+        assertEquals(0, db.syncItemDao().getByStatus(SyncStatus.UPLOADING).size)
+        assertEquals(2, db.syncItemDao().getByStatus(SyncStatus.PENDING).size)
+    }
+
+    @Test
+    fun cancellationRethrowsAndResetsUploadingToPendingAndEmitsIsRunningFalse() = runTest {
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ): UploadResult = throw CancellationException("stopped")
+
+            override suspend fun listAppAlbums(accessToken: String) = emptyList<RemoteAlbumInfo>()
+            override suspend fun createAlbum(accessToken: String, title: String) = RemoteAlbumInfo("a", title)
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ) = emptyList<BatchCreateOutcome>()
+        }
+
+        val engine = SyncEngine(
+            tokenProvider = passThroughTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L)
+        )
+
+        var lastProgress = SyncProgress(isRunning = true)
+        var threwCancellation = false
+        try {
+            engine.syncItems(items(1)) { lastProgress = it }
+        } catch (_: CancellationException) {
+            threwCancellation = true
+        }
+
+        assertTrue(threwCancellation)
+        assertFalse(lastProgress.isRunning)
+        assertEquals(0, db.syncItemDao().getByStatus(SyncStatus.UPLOADING).size)
+    }
+
+    @Test
+    fun evictsStaleAlbumAndRetriesBatchCreateOn404AndRejectsNullMediaId() = runTest {
+        db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "stale-alb", "Camera", 1L))
+        var albumCreates = 0
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ) = UploadResult("tok-$fileName", "sha-$fileName")
+
+            override suspend fun listAppAlbums(accessToken: String) = emptyList<RemoteAlbumInfo>()
+            override suspend fun createAlbum(accessToken: String, title: String): RemoteAlbumInfo {
+                albumCreates++
+                return RemoteAlbumInfo("fresh-alb", title)
+            }
+
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> {
+                if (albumId == "stale-alb") throw HttpApiException(404, "Album missing")
+                return listOf(
+                    BatchCreateOutcome("tok-IMG_2.jpg", true, "m-2", null),
+                    BatchCreateOutcome("tok-IMG_1.jpg", true, null, null) // missing mediaItemId -> must fail
+                )
+            }
+        }
+
+        val engine = SyncEngine(
+            tokenProvider = passThroughTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L)
+        )
+
+        var lastProgress = SyncProgress()
+        engine.syncItems(items(2)) { lastProgress = it }
+
+        assertEquals(1, albumCreates)
+        assertEquals(1, lastProgress.completedCount)
+        assertEquals(1, lastProgress.failedCount)
+        assertEquals(1, db.syncItemDao().getByStatus(SyncStatus.SYNCED).size)
+        assertEquals(1, db.syncItemDao().getByStatus(SyncStatus.FAILED).size)
     }
 }

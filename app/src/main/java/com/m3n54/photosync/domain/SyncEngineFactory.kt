@@ -22,7 +22,7 @@ object SyncEngineFactory {
         val apiClient = PhotosApiClient(okHttp, appContext.contentResolver)
         val resolver = AlbumResolver(db.folderAlbumDao(), apiClient)
         return SyncEngine(
-            tokenProvider = { block -> authManager.withFreshAccessToken(block) },
+            tokenProvider = authManager,
             syncItemDao = db.syncItemDao(),
             albumResolver = resolver,
             apiClient = apiClient
