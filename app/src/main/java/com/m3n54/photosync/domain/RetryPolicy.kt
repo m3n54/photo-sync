@@ -1,6 +1,6 @@
 package com.m3n54.photosync.domain
 
-import com.m3n54.photosync.auth.AuthExpiredException
+import com.m3n54.photosync.domain.AuthExpiredException
 import kotlinx.coroutines.delay
 import java.io.IOException
 

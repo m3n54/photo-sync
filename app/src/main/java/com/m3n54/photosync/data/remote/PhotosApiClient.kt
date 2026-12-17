@@ -2,7 +2,7 @@ package com.m3n54.photosync.data.remote
 
 import android.content.ContentResolver
 import android.net.Uri
-import com.m3n54.photosync.auth.AuthExpiredException
+import com.m3n54.photosync.domain.AuthExpiredException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString

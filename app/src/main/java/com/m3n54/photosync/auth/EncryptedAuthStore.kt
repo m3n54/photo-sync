@@ -5,15 +5,49 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import net.openid.appauth.AuthState
+import java.io.IOException
+import java.security.GeneralSecurityException
+import java.security.KeyStore
 
-class EncryptedAuthStore(context: Context) {
+class EncryptedAuthStore(
+    private val context: Context,
+    private val usePlainFallbackForTest: Boolean = false
+) {
+    private val appContext = context.applicationContext
+    private val lock = Any()
+    @Volatile
+    private var recoveredFromCorruption = false
 
     private val prefs: SharedPreferences by lazy {
-        val masterKey = MasterKey.Builder(context)
+        synchronized(lock) {
+            if (usePlainFallbackForTest) {
+                appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            } else {
+                createEncryptedPrefsWithRecovery()
+            }
+        }
+    }
+
+    private fun createEncryptedPrefsWithRecovery(): SharedPreferences {
+        return try {
+            buildEncryptedPrefs()
+        } catch (_: GeneralSecurityException) {
+            wipeCorruptedStore()
+            recoveredFromCorruption = true
+            buildEncryptedPrefs()
+        } catch (_: IOException) {
+            wipeCorruptedStore()
+            recoveredFromCorruption = true
+            buildEncryptedPrefs()
+        }
+    }
+
+    private fun buildEncryptedPrefs(): SharedPreferences {
+        val masterKey = MasterKey.Builder(appContext)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
-        EncryptedSharedPreferences.create(
-            context,
+        return EncryptedSharedPreferences.create(
+            appContext,
             PREFS_NAME,
             masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
@@ -21,42 +55,72 @@ class EncryptedAuthStore(context: Context) {
         )
     }
 
-    fun saveAuthState(state: AuthState) {
-        prefs.edit().putString(KEY_AUTH_STATE, state.jsonSerializeString()).apply()
+    private fun wipeCorruptedStore() {
+        runCatching {
+            appContext.deleteSharedPreferences(PREFS_NAME)
+        }
+        runCatching {
+            val ks = KeyStore.getInstance("AndroidKeyStore")
+            ks.load(null)
+            if (ks.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
+                ks.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+            }
+        }
     }
 
-    fun loadAuthState(): AuthState? {
+    fun consumeRecoveryFlag(): Boolean {
+        val wasRecovered = recoveredFromCorruption
+        recoveredFromCorruption = false
+        return wasRecovered
+    }
+
+    fun saveAuthState(state: AuthState) {
+        synchronized(lock) {
+            prefs.edit().putString(KEY_AUTH_STATE, state.jsonSerializeString()).apply()
+        }
+    }
+
+    fun loadAuthState(): AuthState? = synchronized(lock) {
         val raw = prefs.getString(KEY_AUTH_STATE, null) ?: return null
-        return runCatching { AuthState.jsonDeserialize(raw) }.getOrNull()
+        runCatching { AuthState.jsonDeserialize(raw) }.getOrNull()
     }
 
     fun saveUserEmail(email: String?) {
-        prefs.edit().putString(KEY_USER_EMAIL, email).apply()
+        synchronized(lock) {
+            prefs.edit().putString(KEY_USER_EMAIL, email).apply()
+        }
     }
 
-    fun loadUserEmail(): String? = prefs.getString(KEY_USER_EMAIL, null)
+    fun loadUserEmail(): String? = synchronized(lock) { prefs.getString(KEY_USER_EMAIL, null) }
 
-    fun saveCustomClientId(clientId: String?) {
-        val trimmed = clientId?.trim().orEmpty()
-        prefs.edit().apply {
-            if (trimmed.isEmpty()) remove(KEY_CUSTOM_CLIENT_ID)
-            else putString(KEY_CUSTOM_CLIENT_ID, trimmed)
-        }.apply()
+    fun saveAccountSub(sub: String?) {
+        synchronized(lock) {
+            prefs.edit().putString(KEY_ACCOUNT_SUB, sub).apply()
+        }
     }
 
-    fun loadCustomClientId(): String? = prefs.getString(KEY_CUSTOM_CLIENT_ID, null)
+    fun loadAccountSub(): String? = synchronized(lock) { prefs.getString(KEY_ACCOUNT_SUB, null) }
+
+    @Deprecated("Replaced in Task 11")
+    fun saveCustomClientId(clientId: String?) {}
+
+    @Deprecated("Replaced in Task 11")
+    fun loadCustomClientId(): String? = null
 
     fun clearAuth() {
-        prefs.edit()
-            .remove(KEY_AUTH_STATE)
-            .remove(KEY_USER_EMAIL)
-            .apply()
+        synchronized(lock) {
+            prefs.edit()
+                .remove(KEY_AUTH_STATE)
+                .remove(KEY_USER_EMAIL)
+                .remove(KEY_ACCOUNT_SUB)
+                .commit()
+        }
     }
 
     private companion object {
         const val PREFS_NAME = "photo_sync_auth_encrypted"
         const val KEY_AUTH_STATE = "auth_state_json"
         const val KEY_USER_EMAIL = "user_email"
-        const val KEY_CUSTOM_CLIENT_ID = "custom_client_id"
+        const val KEY_ACCOUNT_SUB = "account_sub"
     }
 }

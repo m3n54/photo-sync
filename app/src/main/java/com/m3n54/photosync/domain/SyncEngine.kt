@@ -1,6 +1,6 @@
 package com.m3n54.photosync.domain
 
-import com.m3n54.photosync.auth.AuthExpiredException
+import com.m3n54.photosync.domain.AuthExpiredException
 import com.m3n54.photosync.data.local.SyncItemDao
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedItemEntity
