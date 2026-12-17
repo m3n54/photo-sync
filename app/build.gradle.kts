@@ -8,14 +8,18 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 val localProps = Properties().apply {
     val file = rootProject.file("local.properties")
     if (file.exists()) file.inputStream().use(::load)
 }
 
-val googleClientId = localProps.getProperty("GOOGLE_CLIENT_ID", "")
-val clientIdPrefix = googleClientId.substringBefore(".apps.googleusercontent.com", "")
-val oauthRedirectScheme = if (clientIdPrefix.isNotBlank()) {
+val googleClientId = localProps.getProperty("GOOGLE_CLIENT_ID", "").trim()
+val clientIdPrefix = googleClientId.substringBefore(".apps.googleusercontent.com", "").trim()
+val oauthRedirectScheme = if (clientIdPrefix.isNotBlank() && googleClientId.endsWith(".apps.googleusercontent.com")) {
     "com.googleusercontent.apps.$clientIdPrefix"
 } else {
     "com.m3n54.photosync"
