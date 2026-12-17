@@ -101,12 +101,6 @@ class EncryptedAuthStore(
 
     fun loadAccountSub(): String? = synchronized(lock) { prefs.getString(KEY_ACCOUNT_SUB, null) }
 
-    @Deprecated("Replaced in Task 11")
-    fun saveCustomClientId(clientId: String?) {}
-
-    @Deprecated("Replaced in Task 11")
-    fun loadCustomClientId(): String? = null
-
     fun clearAuth() {
         synchronized(lock) {
             prefs.edit()

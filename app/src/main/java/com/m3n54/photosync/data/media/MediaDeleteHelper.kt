@@ -35,18 +35,6 @@ object MediaDeleteHelper {
         return MediaStore.createDeleteRequest(contentResolver, uris).intentSender
     }
 
-    @Deprecated("Replaced in Task 11")
-    @JvmName("deleteLegacyUris")
-    fun deleteLegacy(contentResolver: ContentResolver, uris: List<Uri>): Int {
-        var deleted = 0
-        for (uri in uris) {
-            if (runCatching { contentResolver.delete(uri, null, null) }.getOrDefault(0) > 0) {
-                deleted++
-            }
-        }
-        return deleted
-    }
-
     suspend fun deleteLegacy(
         contentResolver: ContentResolver,
         items: List<LocalMediaItem>

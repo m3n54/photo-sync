@@ -10,6 +10,7 @@ import com.m3n54.photosync.domain.AuthSession
 import com.m3n54.photosync.domain.AuthTokenProvider
 import com.m3n54.photosync.domain.OAuthClientIdValidator
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,15 +49,9 @@ class GoogleAuthManager(
     context: Context,
     private val authStore: EncryptedAuthStore,
     private val httpClient: OkHttpClient,
-    private val revokeEndpoint: String = "https://oauth2.googleapis.com/revoke"
+    private val revokeEndpoint: String = "https://oauth2.googleapis.com/revoke",
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : AuthTokenProvider {
-
-    @Deprecated("Replaced in Task 11")
-    constructor(context: Context, authStore: EncryptedAuthStore) : this(
-        context = context,
-        authStore = authStore,
-        httpClient = OkHttpClient()
-    )
 
     private val appContext = context.applicationContext
     private val matcher = NonChromeBrowserMatcher()
@@ -157,10 +152,10 @@ class GoogleAuthManager(
             state.update(tokenResponse, null)
 
             val claims = extractIdTokenClaims(tokenResponse.idToken)
-            val previousSub = withContext(Dispatchers.IO) { authStore.loadAccountSub() }
+            val previousSub = withContext(ioDispatcher) { authStore.loadAccountSub() }
             val accountChanged = previousSub != null && claims.sub != null && previousSub != claims.sub
 
-            withContext(Dispatchers.IO) {
+            withContext(ioDispatcher) {
                 authEpoch.incrementAndGet()
                 cachedState = state
                 authStore.saveAuthState(state)
@@ -189,7 +184,7 @@ class GoogleAuthManager(
 
     private suspend fun obtainAccessToken(forceRefresh: Boolean): String = tokenMutex.withLock {
         val startEpoch = authEpoch.get()
-        val state = withContext(Dispatchers.IO) { loadOrCacheState() }
+        val state = withContext(ioDispatcher) { loadOrCacheState() }
             ?: throw AuthExpiredException("Belum login ke akun Google pribadi.")
 
         if (forceRefresh) {
@@ -216,7 +211,7 @@ class GoogleAuthManager(
             } catch (ex: AuthorizationException) {
                 state.update(null as TokenResponse?, ex)
                 if (ex.type == AuthorizationException.TYPE_OAUTH_TOKEN_ERROR) {
-                    withContext(Dispatchers.IO) {
+                    withContext(ioDispatcher) {
                         if (authEpoch.get() == startEpoch) {
                             cachedState = state
                             authStore.saveAuthState(state)
@@ -243,7 +238,7 @@ class GoogleAuthManager(
         }
 
         if (state.accessToken != beforeAccessToken || state.accessTokenExpirationTime != beforeExpiry) {
-            withContext(Dispatchers.IO) {
+            withContext(ioDispatcher) {
                 if (authEpoch.get() == startEpoch) {
                     cachedState = state
                     authStore.saveAuthState(state)
@@ -254,7 +249,7 @@ class GoogleAuthManager(
     }
 
     private suspend fun performTokenRequest(tokenRequest: TokenRequest): TokenResponse =
-        withContext(Dispatchers.IO) {
+        withContext(ioDispatcher) {
             val endpoint = tokenRequest.configuration.tokenEndpoint
             val host = endpoint.host?.lowercase().orEmpty()
             val isLoopback = host == "localhost" || host == "127.0.0.1" || host == "::1"
@@ -307,17 +302,9 @@ class GoogleAuthManager(
 
     fun currentEmail(): String? = authStore.loadUserEmail()
 
-    @Deprecated("Replaced in Task 11")
-    fun signOut() {
-        authEpoch.incrementAndGet()
-        cachedState = null
-        authStore.clearAuth()
-        refreshSession()
-    }
-
     suspend fun revokeAndSignOut() {
         authEpoch.incrementAndGet()
-        val tokenToRevoke = withContext(NonCancellable + Dispatchers.IO) {
+        val tokenToRevoke = withContext(NonCancellable + ioDispatcher) {
             val state = loadOrCacheState()
             val token = state?.refreshToken ?: state?.accessToken
             authStore.clearAuth()
@@ -326,7 +313,7 @@ class GoogleAuthManager(
             token
         }
         if (!tokenToRevoke.isNullOrBlank()) {
-            withContext(Dispatchers.IO) {
+            withContext(ioDispatcher) {
                 runCatching {
                     val body = FormBody.Builder().add("token", tokenToRevoke).build()
                     val req = Request.Builder().url(revokeEndpoint).post(body).build()

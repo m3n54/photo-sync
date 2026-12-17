@@ -1,11 +1,9 @@
 package com.m3n54.photosync.ui.gallery
 
-import android.app.Application
 import android.content.ContentResolver
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.m3n54.photosync.data.local.SyncDatabase
 import com.m3n54.photosync.data.local.SyncItemDao
 import com.m3n54.photosync.data.local.SyncPreferencesStore
 import com.m3n54.photosync.data.local.SyncSettings
@@ -139,16 +137,6 @@ class GalleryViewModel(
     private val prefsStore: SyncPreferencesStore,
     private val contentResolver: ContentResolver
 ) : ViewModel() {
-
-    // Temporary AndroidViewModel-compatible constructor removed once AppContainer.viewModelFactory is wired in Task 11.
-    constructor(application: Application) : this(
-        savedStateHandle = SavedStateHandle(),
-        syncItemDao = SyncDatabase.getInstance(application).syncItemDao(),
-        mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(application.contentResolver)),
-        mediaRepo = MediaStoreRepository(application.contentResolver),
-        prefsStore = SyncPreferencesStore.getInstance(application),
-        contentResolver = application.contentResolver
-    )
 
     private val selectedBucket = MutableStateFlow<String?>(null)
     private val selectedIds = MutableStateFlow<Set<Long>>(emptySet())

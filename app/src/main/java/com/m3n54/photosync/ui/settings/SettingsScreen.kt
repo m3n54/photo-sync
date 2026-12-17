@@ -14,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -23,10 +24,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -44,7 +45,6 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onLoginViaOpera: () -> Unit,
     onSignOut: () -> Unit,
-    onSaveClientId: (String) -> Unit,
     onToggleAutoBackup: (Boolean) -> Unit,
     onToggleWifiOnly: (Boolean) -> Unit,
     onToggleRequireCharging: (Boolean) -> Unit,
@@ -54,13 +54,14 @@ fun SettingsScreen(
     onToggleMonitoredFolder: (String) -> Unit,
     onResetHistory: () -> Unit
 ) {
-    var clientIdInput by remember(uiState.clientId) { mutableStateOf(uiState.clientId) }
+    var showSignOutDialog by remember { mutableStateOf(false) }
+    var showResetDialog by remember { mutableStateOf(false) }
+
     val syncSettings = uiState.syncSettings
     val folderChoices = remember(uiState.availableBuckets, syncSettings.monitoredFolders) {
         (uiState.availableBuckets + syncSettings.monitoredFolders).distinct().sorted()
     }
-    val hasRedirectMismatch = uiState.buildClientId.isBlank() ||
-        (uiState.clientId.isNotBlank() && uiState.clientId != uiState.buildClientId)
+    val canLaunchLogin = uiState.isClientIdValid && uiState.resolvedBrowserName != null
 
     Scaffold(
         topBar = {
@@ -87,15 +88,31 @@ fun SettingsScreen(
                     Text("Akun Google Pribadi (5 TB)", style = MaterialTheme.typography.titleMedium)
                     Text(
                         if (uiState.isSignedIn) "Terhubung: ${uiState.email ?: "Akun aktif"}"
-                        else "Belum login (OAuth akan dibuka lewat Opera / non-Chrome)",
+                        else "Belum login (OAuth akan dibuka lewat browser non-Chrome tepercaya)",
                         style = MaterialTheme.typography.bodyMedium
                     )
+                    Text(
+                        uiState.resolvedBrowserName?.let { "Browser OAuth terpilih: $it" }
+                            ?: "Tidak ditemukan browser non-Chrome tepercaya (install Opera terlebih dahulu).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (uiState.resolvedBrowserName != null) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        }
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onLoginViaOpera) {
-                            Text(if (uiState.isSignedIn) "Ganti / Login Ulang" else "Login via Opera")
+                        Button(
+                            onClick = onLoginViaOpera,
+                            enabled = canLaunchLogin
+                        ) {
+                            Text(
+                                if (uiState.isSignedIn) "Ganti / Login Ulang"
+                                else "Login via ${uiState.resolvedBrowserName ?: "Opera"}"
+                            )
                         }
                         if (uiState.isSignedIn) {
-                            OutlinedButton(onClick = onSignOut) { Text("Keluar") }
+                            OutlinedButton(onClick = { showSignOutDialog = true }) { Text("Keluar") }
                         }
                     }
                 }
@@ -103,26 +120,22 @@ fun SettingsScreen(
 
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Android OAuth Client ID", style = MaterialTheme.typography.titleMedium)
-                    OutlinedTextField(
-                        value = clientIdInput,
-                        onValueChange = { clientIdInput = it },
-                        singleLine = true,
-                        label = { Text("xxxx.apps.googleusercontent.com") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    Text("Konfigurasi OAuth Build-Time", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Redirect scheme saat build: ${uiState.buildRedirectScheme}",
+                        "Google Android Client ID: ${uiState.clientId.ifBlank { "(Belum diisi di local.properties)" }}",
                         style = MaterialTheme.typography.bodySmall
                     )
-                    if (hasRedirectMismatch) {
+                    Text(
+                        "Redirect scheme manifest: ${uiState.buildRedirectScheme}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (!uiState.isClientIdValid) {
                         Text(
-                            "Peringatan: GOOGLE_CLIENT_ID belum cocok/kosong saat APK di-build. Isi GOOGLE_CLIENT_ID di local.properties lalu rebuild APK agar callback OAuth dari Opera tertangkap AndroidManifest.",
+                            "GOOGLE_CLIENT_ID belum diisi atau formatnya tidak valid saat APK di-build. Isi di local.properties lalu rebuild APK.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
                     }
-                    Button(onClick = { onSaveClientId(clientIdInput) }) { Text("Simpan Client ID") }
                 }
             }
 
@@ -238,7 +251,7 @@ fun SettingsScreen(
                 }
             }
 
-            OutlinedButton(onClick = onResetHistory, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = { showResetDialog = true }, modifier = Modifier.fillMaxWidth()) {
                 Text("Reset Riwayat Sync Lokal")
             }
 
@@ -247,5 +260,47 @@ fun SettingsScreen(
                 Text(uiState.statusMessage, color = MaterialTheme.colorScheme.secondary)
             }
         }
+    }
+
+    if (showSignOutDialog) {
+        AlertDialog(
+            onDismissRequest = { showSignOutDialog = false },
+            title = { Text("Keluar dari akun?") },
+            text = {
+                Text("Token sesi akan dicabut dan riwayat sync serta peta album lokal akan dibersihkan dari perangkat.")
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showSignOutDialog = false
+                    onSignOut()
+                }) {
+                    Text("Keluar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSignOutDialog = false }) { Text("Batal") }
+            }
+        )
+    }
+
+    if (showResetDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetDialog = false },
+            title = { Text("Reset riwayat sync?") },
+            text = {
+                Text("Daftar status backup dan peta album lokal akan dihapus. File di HP dan di Google Photos tidak dihapus.")
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showResetDialog = false
+                    onResetHistory()
+                }) {
+                    Text("Lanjutkan")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetDialog = false }) { Text("Batal") }
+            }
+        )
     }
 }

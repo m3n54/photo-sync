@@ -8,12 +8,8 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import com.m3n54.photosync.auth.EncryptedAuthStore
-import com.m3n54.photosync.auth.GoogleAuthManager
-import com.m3n54.photosync.data.local.SyncDatabase
+import com.m3n54.photosync.PhotoSyncApp
 import com.m3n54.photosync.data.media.MediaPermissionsHelper
-import com.m3n54.photosync.data.media.MediaStoreRepository
-import com.m3n54.photosync.data.remote.PhotosApiClient
 import com.m3n54.photosync.domain.DuplicateChecker
 import com.m3n54.photosync.domain.DuplicateIndex
 import kotlinx.coroutines.CoroutineDispatcher
@@ -25,8 +21,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -90,7 +84,6 @@ class BackupForegroundService : Service() {
         job = scope.launch(dispatcher, start = CoroutineStart.LAZY) {
             val wakeLock = acquireWakeLock()
             val wifiLock = acquireWifiLock()
-            var localAuthManager: GoogleAuthManager? = null
             try {
                 val customExecutor = syncExecutor
                 if (customExecutor != null) {
@@ -98,37 +91,20 @@ class BackupForegroundService : Service() {
                         handedOff.set(true)
                     }
                 } else {
-                    val app = applicationContext
-                    val db = SyncDatabase.getInstance(app)
-                    val okHttp = OkHttpClient.Builder()
-                        .connectTimeout(30, TimeUnit.SECONDS)
-                        .writeTimeout(180, TimeUnit.SECONDS)
-                        .readTimeout(300, TimeUnit.SECONDS)
-                        .build()
-                    val authManager = GoogleAuthManager(app, EncryptedAuthStore(app), okHttp)
-                    localAuthManager = authManager
-                    val apiClient = PhotosApiClient(okHttp, app.contentResolver)
-                    val coordinator = SyncRunCoordinator(
-                        appContext = app,
-                        tokenProvider = authManager,
-                        syncItemDao = db.syncItemDao(),
-                        folderAlbumDao = db.folderAlbumDao(),
-                        apiClient = apiClient
+                    val container = (applicationContext as PhotoSyncApp).container
+                    val selectedMedia = container.mediaRepo.loadMediaByIds(targetIds)
+                    val index = DuplicateIndex.from(
+                        container.database.syncItemDao().getByIds(targetIds.toList())
                     )
-
-                    val mediaRepo = MediaStoreRepository(contentResolver)
-                    val selectedMedia = mediaRepo.loadMediaByIds(targetIds)
-                    val index = DuplicateIndex.from(db.syncItemDao().getByIds(targetIds.toList()))
                     val queue = selectedMedia.filter {
                         !DuplicateChecker.isAlreadySynced(it.mediaStoreId, it.fingerprint, index)
                     }
                     ranNonEmptyQueue = queue.isNotEmpty()
                     handedOff.set(true)
-                    coordinator.runWithExistingLock(queue)
+                    container.syncRunCoordinator.runWithExistingLock(queue)
                 }
             } finally {
                 activeJob.compareAndSet(job, null)
-                localAuthManager?.dispose()
                 runCatching { if (wifiLock?.isHeld == true) wifiLock.release() }
                 runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
                 val shouldRemoveNotif = !ranNonEmptyQueue ||

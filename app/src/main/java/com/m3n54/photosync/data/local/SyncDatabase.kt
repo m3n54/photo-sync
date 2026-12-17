@@ -39,16 +39,33 @@ abstract class SyncDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: SyncDatabase? = null
 
+        @Volatile
+        private var INSTANCE_APP: Context? = null
+
         fun getInstance(context: Context): SyncDatabase {
-            return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: Room.databaseBuilder(
-                    context.applicationContext,
-                    SyncDatabase::class.java,
-                    "photo_sync.db"
-                )
-                    .addMigrations(MIGRATION_1_2)
-                    .build()
-                    .also { INSTANCE = it }
+            val app = context.applicationContext
+            val existing = INSTANCE
+            if (existing != null && INSTANCE_APP === app) {
+                return existing
+            }
+            return synchronized(this) {
+                val lockedExisting = INSTANCE
+                if (lockedExisting != null && INSTANCE_APP === app) {
+                    lockedExisting
+                } else {
+                    runCatching { lockedExisting?.close() }
+                    Room.databaseBuilder(
+                        app,
+                        SyncDatabase::class.java,
+                        "photo_sync.db"
+                    )
+                        .addMigrations(MIGRATION_1_2)
+                        .build()
+                        .also {
+                            INSTANCE = it
+                            INSTANCE_APP = app
+                        }
+                }
             }
         }
     }

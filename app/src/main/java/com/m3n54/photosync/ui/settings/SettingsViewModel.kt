@@ -1,109 +1,163 @@
 package com.m3n54.photosync.ui.settings
 
-import android.app.Application
-import androidx.lifecycle.AndroidViewModel
+import android.content.Context
+import android.content.Intent
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.m3n54.photosync.BuildConfig
 import com.m3n54.photosync.auth.EncryptedAuthStore
 import com.m3n54.photosync.auth.GoogleAuthManager
-import com.m3n54.photosync.data.local.SyncDatabase
+import com.m3n54.photosync.data.local.FolderAlbumDao
+import com.m3n54.photosync.data.local.SyncItemDao
 import com.m3n54.photosync.data.local.SyncPreferencesStore
 import com.m3n54.photosync.data.local.SyncSettings
-import com.m3n54.photosync.data.media.MediaPermissionsHelper
+import com.m3n54.photosync.data.media.MediaCacheRepository
 import com.m3n54.photosync.data.media.MediaStoreRepository
+import com.m3n54.photosync.domain.OAuthClientIdValidator
 import com.m3n54.photosync.service.AutoBackupScheduler
+import com.m3n54.photosync.service.BackupForegroundService
+import com.m3n54.photosync.service.BackupProgressBus
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class SettingsUiState(
     val isSignedIn: Boolean = false,
     val email: String? = null,
-    val clientId: String = "",
-    val buildClientId: String = BuildConfig.GOOGLE_CLIENT_ID,
+    val clientId: String = BuildConfig.GOOGLE_CLIENT_ID,
+    val isClientIdValid: Boolean = OAuthClientIdValidator.isValid(BuildConfig.GOOGLE_CLIENT_ID),
     val buildRedirectScheme: String = BuildConfig.OAUTH_REDIRECT_SCHEME,
+    val resolvedBrowserName: String? = null,
     val syncSettings: SyncSettings = SyncSettings(),
     val availableBuckets: List<String> = emptyList(),
     val statusMessage: String? = null
 )
 
-class SettingsViewModel(application: Application) : AndroidViewModel(application) {
-    private val authStore = EncryptedAuthStore(application)
-    val authManager = GoogleAuthManager(application, authStore)
-    private val db = SyncDatabase.getInstance(application)
-    private val prefsStore = SyncPreferencesStore.getInstance(application)
-    private val mediaRepo = MediaStoreRepository(application.contentResolver)
+class SettingsViewModel(
+    private val appContext: Context,
+    private val authManager: GoogleAuthManager,
+    private val authStore: EncryptedAuthStore,
+    private val syncItemDao: SyncItemDao,
+    private val folderAlbumDao: FolderAlbumDao,
+    private val prefsStore: SyncPreferencesStore,
+    private val mediaCacheRepo: MediaCacheRepository,
+    private val progressBus: BackupProgressBus,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
-        SettingsUiState(
-            isSignedIn = authManager.isSignedIn(),
-            email = authManager.currentEmail(),
-            clientId = authManager.resolveClientId(),
-            syncSettings = prefsStore.currentSettings()
-        )
+        SettingsUiState(syncSettings = prefsStore.currentSettings())
     )
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
     init {
         viewModelScope.launch {
-            prefsStore.settings.collect { settings ->
-                _uiState.value = _uiState.value.copy(syncSettings = settings)
+            withContext(ioDispatcher) {
+                authManager.refreshSession()
+            }
+            if (authStore.consumeRecoveryFlag()) {
+                _uiState.update {
+                    it.copy(statusMessage = "Penyimpanan sesi direset karena kunci keamanan berubah. Silakan login ulang.")
+                }
             }
         }
-        refreshBuckets()
-    }
-
-    fun refreshBuckets() {
-        val app = getApplication<Application>()
-        if (!MediaPermissionsHelper.hasMediaPermissions(app)) return
         viewModelScope.launch {
-            val media = mediaRepo.loadAllMedia()
-            val buckets = MediaStoreRepository.extractBuckets(media)
-            _uiState.value = _uiState.value.copy(availableBuckets = buckets)
+            authManager.authSession.collect { session ->
+                _uiState.update {
+                    it.copy(
+                        isSignedIn = session.isSignedIn,
+                        email = session.email,
+                        resolvedBrowserName = session.resolvedBrowserName
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            prefsStore.settings.collect { settings ->
+                _uiState.update { it.copy(syncSettings = settings) }
+            }
+        }
+        viewModelScope.launch {
+            mediaCacheRepo.mediaFlow.collect { media ->
+                val buckets = MediaStoreRepository.extractBuckets(media)
+                _uiState.update { it.copy(availableBuckets = buckets) }
+            }
         }
     }
 
-    fun refreshAuthState(message: String? = null) {
-        _uiState.value = _uiState.value.copy(
-            isSignedIn = authManager.isSignedIn(),
-            email = authManager.currentEmail(),
-            clientId = authManager.resolveClientId(),
-            statusMessage = message
-        )
+    suspend fun createAuthIntent(): Result<Intent> = withContext(ioDispatcher) {
+        runCatching { authManager.createAuthIntent() }
     }
 
-    fun updateClientId(value: String) {
-        authStore.saveCustomClientId(value)
-        refreshAuthState("Client ID tersimpan.")
+    fun handleAuthResponse(intent: Intent) {
+        viewModelScope.launch {
+            authManager.handleAuthResponse(intent)
+                .onSuccess { outcome ->
+                    if (outcome.accountChanged) {
+                        BackupForegroundService.stopBackup(appContext)
+                        AutoBackupScheduler.cancelAll(appContext)
+                        withContext(ioDispatcher) {
+                            syncItemDao.clearAll()
+                            folderAlbumDao.clearAll()
+                        }
+                    }
+                    progressBus.clearSummary()
+                    _uiState.update {
+                        val suffix = if (outcome.accountChanged) " (riwayat akun lama dibersihkan)" else ""
+                        it.copy(statusMessage = "Login berhasil: ${outcome.email ?: "Terhubung"}$suffix")
+                    }
+                }
+                .onFailure { err ->
+                    val safeMsg = err.message?.take(120) ?: "Otentikasi gagal"
+                    _uiState.update { it.copy(statusMessage = "Login gagal: $safeMsg") }
+                }
+        }
     }
 
     fun signOut() {
-        authManager.signOut()
-        refreshAuthState("Akun terputus dari aplikasi.")
+        viewModelScope.launch {
+            BackupForegroundService.stopBackup(appContext)
+            AutoBackupScheduler.cancelAll(appContext)
+            authManager.revokeAndSignOut()
+            withContext(ioDispatcher) {
+                syncItemDao.clearAll()
+                folderAlbumDao.clearAll()
+            }
+            progressBus.resetAll()
+            _uiState.update {
+                it.copy(statusMessage = "Akun terputus dan riwayat sync lokal dibersihkan.")
+            }
+        }
     }
 
     fun setAutoBackupEnabled(enabled: Boolean) {
         prefsStore.setAutoBackupEnabled(enabled)
-        AutoBackupScheduler.syncSchedule(getApplication(), prefsStore.currentSettings())
-        refreshAuthState(
-            if (enabled) "Auto-Backup terjadwal aktif." else "Auto-Backup terjadwal dimatikan."
-        )
+        AutoBackupScheduler.syncSchedule(appContext, prefsStore.currentSettings())
+        _uiState.update {
+            it.copy(
+                statusMessage = if (enabled) "Auto-Backup terjadwal aktif." else "Auto-Backup terjadwal dimatikan."
+            )
+        }
     }
 
     fun setWifiOnly(wifiOnly: Boolean) {
         prefsStore.setWifiOnly(wifiOnly)
-        AutoBackupScheduler.syncSchedule(getApplication(), prefsStore.currentSettings())
+        AutoBackupScheduler.syncSchedule(appContext, prefsStore.currentSettings())
     }
 
     fun setRequireCharging(requireCharging: Boolean) {
         prefsStore.setRequireCharging(requireCharging)
-        AutoBackupScheduler.syncSchedule(getApplication(), prefsStore.currentSettings())
+        AutoBackupScheduler.syncSchedule(appContext, prefsStore.currentSettings())
     }
 
     fun setIntervalHours(hours: Long) {
         prefsStore.setIntervalHours(hours)
-        AutoBackupScheduler.syncSchedule(getApplication(), prefsStore.currentSettings())
+        AutoBackupScheduler.syncSchedule(appContext, prefsStore.currentSettings())
     }
 
     fun setMonitorAllFolders(monitorAll: Boolean) {
@@ -116,18 +170,31 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun runAutoBackupNow() {
         val current = prefsStore.currentSettings()
-        AutoBackupScheduler.enqueueImmediate(getApplication(), current)
-        refreshAuthState(
-            if (current.wifiOnly) "Auto-backup diantrekan (menunggu Wi-Fi)."
-            else "Auto-backup diantrekan."
-        )
+        AutoBackupScheduler.enqueueImmediate(appContext, current)
+        _uiState.update {
+            it.copy(
+                statusMessage = if (current.wifiOnly) {
+                    "Auto-backup diantrekan (menunggu Wi-Fi)."
+                } else {
+                    "Auto-backup diantrekan."
+                }
+            )
+        }
     }
 
     fun resetSyncHistory() {
+        if (progressBus.isSyncActive()) {
+            _uiState.update {
+                it.copy(statusMessage = "Tidak dapat mereset riwayat saat proses backup sedang berjalan.")
+            }
+            return
+        }
         viewModelScope.launch {
-            db.syncItemDao().clearAll()
-            db.folderAlbumDao().clearAll()
-            refreshAuthState("Riwayat sync dan peta album direset.")
+            withContext(ioDispatcher) {
+                syncItemDao.clearAll()
+                folderAlbumDao.clearAll()
+            }
+            _uiState.update { it.copy(statusMessage = "Riwayat sync dan peta album direset.") }
         }
     }
 }

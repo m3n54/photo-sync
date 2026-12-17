@@ -1,0 +1,104 @@
+package com.m3n54.photosync.di
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.createSavedStateHandle
+import androidx.lifecycle.viewmodel.CreationExtras
+import androidx.work.ListenableWorker
+import androidx.work.WorkerFactory
+import androidx.work.WorkerParameters
+import com.m3n54.photosync.auth.EncryptedAuthStore
+import com.m3n54.photosync.auth.GoogleAuthManager
+import com.m3n54.photosync.data.local.SyncDatabase
+import com.m3n54.photosync.data.local.SyncPreferencesStore
+import com.m3n54.photosync.data.media.MediaCacheRepository
+import com.m3n54.photosync.data.media.MediaStoreRepository
+import com.m3n54.photosync.data.remote.PhotosApiClient
+import com.m3n54.photosync.service.AutoBackupWorker
+import com.m3n54.photosync.service.BackupProgressBus
+import com.m3n54.photosync.service.SyncRunCoordinator
+import com.m3n54.photosync.ui.gallery.GalleryViewModel
+import com.m3n54.photosync.ui.settings.SettingsViewModel
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
+
+class AppContainer(context: Context) {
+    val appContext: Context = context.applicationContext
+
+    val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(180, TimeUnit.SECONDS)
+            .readTimeout(300, TimeUnit.SECONDS)
+            .build()
+    }
+
+    val database: SyncDatabase by lazy { SyncDatabase.getInstance(appContext) }
+    val prefsStore: SyncPreferencesStore by lazy { SyncPreferencesStore.getInstance(appContext) }
+    val authStore: EncryptedAuthStore by lazy { EncryptedAuthStore(appContext) }
+    val authManager: GoogleAuthManager by lazy { GoogleAuthManager(appContext, authStore, httpClient) }
+    val mediaRepo: MediaStoreRepository by lazy { MediaStoreRepository(appContext.contentResolver) }
+    val mediaCacheRepo: MediaCacheRepository by lazy { MediaCacheRepository(mediaRepo) }
+    val apiClient: PhotosApiClient by lazy { PhotosApiClient(httpClient, appContext.contentResolver) }
+
+    val syncRunCoordinator: SyncRunCoordinator by lazy {
+        SyncRunCoordinator(
+            appContext = appContext,
+            tokenProvider = authManager,
+            syncItemDao = database.syncItemDao(),
+            folderAlbumDao = database.folderAlbumDao(),
+            apiClient = apiClient
+        )
+    }
+
+    val viewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
+            return when {
+                modelClass.isAssignableFrom(GalleryViewModel::class.java) -> GalleryViewModel(
+                    savedStateHandle = extras.createSavedStateHandle(),
+                    syncItemDao = database.syncItemDao(),
+                    mediaCacheRepo = mediaCacheRepo,
+                    mediaRepo = mediaRepo,
+                    prefsStore = prefsStore,
+                    contentResolver = appContext.contentResolver
+                ) as T
+
+                modelClass.isAssignableFrom(SettingsViewModel::class.java) -> SettingsViewModel(
+                    appContext = appContext,
+                    authManager = authManager,
+                    authStore = authStore,
+                    syncItemDao = database.syncItemDao(),
+                    folderAlbumDao = database.folderAlbumDao(),
+                    prefsStore = prefsStore,
+                    mediaCacheRepo = mediaCacheRepo,
+                    progressBus = BackupProgressBus
+                ) as T
+
+                else -> throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+            }
+        }
+    }
+
+    val workerFactory: WorkerFactory = object : WorkerFactory() {
+        override fun createWorker(
+            appContext: Context,
+            workerClassName: String,
+            workerParameters: WorkerParameters
+        ): ListenableWorker? {
+            return when (workerClassName) {
+                AutoBackupWorker::class.java.name -> AutoBackupWorker(
+                    appContext = appContext,
+                    params = workerParameters,
+                    authManager = authManager,
+                    syncItemDao = database.syncItemDao(),
+                    prefsStore = prefsStore,
+                    mediaCacheRepo = mediaCacheRepo,
+                    syncRunCoordinator = syncRunCoordinator
+                )
+                else -> null
+            }
+        }
+    }
+}
