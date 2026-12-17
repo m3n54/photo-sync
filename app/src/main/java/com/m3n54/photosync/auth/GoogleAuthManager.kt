@@ -11,6 +11,7 @@ import com.m3n54.photosync.domain.AuthTokenProvider
 import com.m3n54.photosync.domain.OAuthClientIdValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -221,6 +222,7 @@ class GoogleAuthManager(
                             authStore.saveAuthState(state)
                         }
                     }
+                    refreshSession()
                 }
                 throw AuthExpiredException(
                     ex.errorDescription ?: "Sesi login kedaluwarsa, silakan login ulang via Opera."
@@ -281,15 +283,17 @@ class GoogleAuthManager(
                         .fromResponseJson(json)
                         .build()
                 } else {
-                    val error = json?.optString("error")?.takeIf { it.isNotBlank() }
-                    val errorDesc = json?.optString("error_description")?.takeIf { it.isNotBlank() }
+                    val errorObj = json?.optJSONObject("error")
+                    val error = (json?.opt("error") as? String)?.takeIf { it.isNotBlank() }
+                    val errorDesc = (json?.opt("error_description") as? String)?.takeIf { it.isNotBlank() }
+                        ?: (errorObj?.opt("message") as? String)?.takeIf { it.isNotBlank() }
                         ?: "Token request failed (HTTP ${response.code})"
+                    if (response.code >= 500) {
+                        throw IOException(errorDesc)
+                    }
                     if (error != null) {
                         val template = AuthorizationException.TokenRequestErrors.byString(error)
                         throw AuthorizationException.fromOAuthTemplate(template, error, errorDesc, null)
-                    }
-                    if (response.code >= 500) {
-                        throw IOException(errorDesc)
                     }
                     throw AuthorizationException.fromTemplate(
                         AuthorizationException.TokenRequestErrors.OTHER,
@@ -313,10 +317,13 @@ class GoogleAuthManager(
 
     suspend fun revokeAndSignOut() {
         authEpoch.incrementAndGet()
-        val tokenToRevoke = withContext(Dispatchers.IO) {
+        val tokenToRevoke = withContext(NonCancellable + Dispatchers.IO) {
             val state = loadOrCacheState()
+            val token = state?.refreshToken ?: state?.accessToken
+            authStore.clearAuth()
             cachedState = null
-            state?.refreshToken ?: state?.accessToken
+            refreshSession()
+            token
         }
         if (!tokenToRevoke.isNullOrBlank()) {
             withContext(Dispatchers.IO) {
@@ -327,10 +334,6 @@ class GoogleAuthManager(
                 }
             }
         }
-        withContext(Dispatchers.IO) {
-            authStore.clearAuth()
-        }
-        refreshSession()
     }
 
     fun dispose() {
