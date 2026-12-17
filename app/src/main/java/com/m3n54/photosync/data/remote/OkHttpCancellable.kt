@@ -5,7 +5,6 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Response
 import java.io.IOException
-import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
@@ -20,7 +19,13 @@ suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont 
         }
 
         override fun onResponse(call: Call, response: Response) {
-            cont.resume(response)
+            if (cont.isCancelled) {
+                response.close()
+                return
+            }
+            cont.resume(response) { _, value, _ ->
+                value.close()
+            }
         }
     })
 }

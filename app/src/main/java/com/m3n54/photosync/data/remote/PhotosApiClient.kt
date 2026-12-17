@@ -46,6 +46,7 @@ class PhotosApiClient(
         onProgress: (Long, Long) -> Unit
     ): UploadResult = withContext(Dispatchers.IO) {
         val actualSize = resolveExactSize(contentUri, sizeBytes)
+        require(actualSize > 0L) { "Ukuran file tidak valid ($actualSize byte)" }
         val safeMime = sanitizeMimeType(mimeType)
         val safeHeaderName = sanitizeAsciiHeaderValue(fileName)
 
@@ -62,6 +63,7 @@ class PhotosApiClient(
         val uploadContext = currentCoroutineContext()
         var offset = 0L
         var attemptsOnSession = 0
+        var incompleteAttempts = 0
         while (offset < actualSize) {
             val remaining = actualSize - offset
             val partLength = minOf(effectiveChunkSize, remaining)
@@ -85,34 +87,82 @@ class PhotosApiClient(
                 .post(body)
                 .build()
 
-            try {
-                val tokenResult = httpClient.newCall(uploadRequest).awaitResponse().use { resp ->
-                    if (resp.code == 308 && !isFinal) {
-                        null
+            val outcome = try {
+                httpClient.newCall(uploadRequest).awaitResponse().use { resp ->
+                    if (resp.code == 308) {
+                        val received = resp.header("X-Goog-Upload-Size-Received")?.toLongOrNull()
+                        ChunkResponse.Incomplete(received)
                     } else {
                         ensureSuccess(resp, "Upload bytes")
+                        val token = resp.body?.string()?.takeIf { it.isNotBlank() }
                         if (isFinal) {
-                            resp.body?.string()?.takeIf { it.isNotBlank() }
-                                ?: throw IllegalStateException("Upload token kosong")
+                            ChunkResponse.Finalized(
+                                token ?: throw IllegalStateException("Upload token kosong")
+                            )
                         } else {
-                            null
+                            ChunkResponse.Incomplete(offset + partLength)
                         }
                     }
-                }
-                offset += partLength
-                attemptsOnSession = 0
-                if (tokenResult != null) {
-                    return@withContext UploadResult(uploadToken = tokenResult, contentSha256 = expectedSha)
                 }
             } catch (ex: Exception) {
                 if (ex !is TransientApiException && ex !is IOException) throw ex
                 attemptsOnSession++
                 if (attemptsOnSession >= MAX_SESSION_QUERY_RETRIES) throw ex
-                offset = queryUploadOffset(accessToken, session.uploadUrl).coerceIn(0L, actualSize)
+                when (val queried = queryUploadStatus(accessToken, session.uploadUrl, actualSize)) {
+                    is QueryStatusResult.Finalized -> {
+                        return@withContext UploadResult(uploadToken = queried.token, contentSha256 = expectedSha)
+                    }
+                    is QueryStatusResult.Active -> {
+                        if (queried.receivedBytes >= actualSize) {
+                            throw TransientApiException(503, "Upload session active at full size without finalization")
+                        }
+                        offset = queried.receivedBytes
+                        continue
+                    }
+                }
+            }
+
+            when (outcome) {
+                is ChunkResponse.Finalized -> {
+                    return@withContext UploadResult(uploadToken = outcome.token, contentSha256 = expectedSha)
+                }
+                is ChunkResponse.Incomplete -> {
+                    attemptsOnSession = 0
+                    val nextOffset = when {
+                        outcome.receivedBytes != null -> outcome.receivedBytes.coerceIn(0L, actualSize)
+                        !isFinal -> offset + partLength
+                        else -> when (val queried = queryUploadStatus(accessToken, session.uploadUrl, actualSize)) {
+                            is QueryStatusResult.Finalized -> {
+                                return@withContext UploadResult(uploadToken = queried.token, contentSha256 = expectedSha)
+                            }
+                            is QueryStatusResult.Active -> queried.receivedBytes
+                        }
+                    }
+                    if (isFinal || nextOffset <= offset || nextOffset >= actualSize) {
+                        incompleteAttempts++
+                        if (incompleteAttempts >= MAX_SESSION_QUERY_RETRIES) {
+                            throw TransientApiException(503, "Upload belum selesai setelah $incompleteAttempts respons 308")
+                        }
+                        offset = if (nextOffset >= actualSize) offset else nextOffset
+                    } else {
+                        incompleteAttempts = 0
+                        offset = nextOffset
+                    }
+                }
             }
         }
 
         throw IllegalStateException("Upload selesai tanpa menerima uploadToken")
+    }
+
+    private sealed interface ChunkResponse {
+        data class Finalized(val token: String) : ChunkResponse
+        data class Incomplete(val receivedBytes: Long?) : ChunkResponse
+    }
+
+    private sealed interface QueryStatusResult {
+        data class Finalized(val token: String) : QueryStatusResult
+        data class Active(val receivedBytes: Long) : QueryStatusResult
     }
 
     private data class UploadSession(val uploadUrl: String, val granularity: Long)
@@ -145,7 +195,11 @@ class PhotosApiClient(
         }
     }
 
-    private suspend fun queryUploadOffset(accessToken: String, uploadUrl: String): Long {
+    private suspend fun queryUploadStatus(
+        accessToken: String,
+        uploadUrl: String,
+        totalSize: Long
+    ): QueryStatusResult {
         val queryReq = Request.Builder()
             .url(uploadUrl)
             .header("Authorization", "Bearer $accessToken")
@@ -155,7 +209,15 @@ class PhotosApiClient(
 
         return httpClient.newCall(queryReq).awaitResponse().use { resp ->
             ensureSuccess(resp, "Query resumable upload")
-            resp.header("X-Goog-Upload-Size-Received")?.toLongOrNull() ?: 0L
+            val status = resp.header("X-Goog-Upload-Status")?.trim()?.lowercase()
+            if (status == "final") {
+                val token = resp.body?.string()?.trim()?.takeIf { it.isNotBlank() }
+                    ?: throw TransientApiException(503, "Upload session finalized without token")
+                QueryStatusResult.Finalized(token)
+            } else {
+                val received = resp.header("X-Goog-Upload-Size-Received")?.toLongOrNull() ?: 0L
+                QueryStatusResult.Active(received.coerceIn(0L, totalSize))
+            }
         }
     }
 
@@ -283,7 +345,7 @@ class PhotosApiClient(
         val code = resp.code
         val errBody = runCatching {
             resp.peekBody(MAX_ERROR_PEEK_BYTES).string()
-                .replace(Regex("[\\r\\n]+"), " ")
+                .replace(LINE_BREAK_REGEX, " ")
                 .trim()
                 .take(MAX_ERROR_CHARS)
         }.getOrDefault("")
@@ -301,5 +363,6 @@ class PhotosApiClient(
         const val MAX_ERROR_PEEK_BYTES = 512L
         const val MAX_ERROR_CHARS = 240
         val MIME_REGEX = Regex("^[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+$")
+        val LINE_BREAK_REGEX = Regex("[\\r\\n]+")
     }
 }

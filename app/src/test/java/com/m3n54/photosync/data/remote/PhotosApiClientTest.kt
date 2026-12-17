@@ -171,4 +171,123 @@ class PhotosApiClientTest {
         val albums = client.listAppAlbums("tok")
         assertEquals(2, albums.size)
     }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsZeroByteUpload() = runTest {
+        val emptyFile = File(context.cacheDir, "empty_test.bin").apply { writeBytes(ByteArray(0)) }
+        client.uploadResumable("tok", Uri.fromFile(emptyFile), "empty.jpg", "image/jpeg", 0L)
+    }
+
+    @Test
+    fun retriesFinalChunkWhen308ReturnedThen200WithToken() = runTest {
+        val sampleFile = File(context.cacheDir, "final_308.bin").apply {
+            writeBytes("ABCD".toByteArray()) // 4 bytes = single final chunk
+        }
+        val base = server.url("/").toString().trimEnd('/')
+
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-URL", "$base/up/session-308")
+        )
+        // Final chunk returns 308 with partial receipt (2 bytes)
+        server.enqueue(
+            MockResponse().setResponseCode(308)
+                .addHeader("X-Goog-Upload-Size-Received", "2")
+        )
+        // Retry remaining 2..3 -> 200 with token
+        server.enqueue(MockResponse().setResponseCode(200).setBody("tok-after-308"))
+
+        val result = client.uploadResumable(
+            accessToken = "tok",
+            contentUri = Uri.fromFile(sampleFile),
+            fileName = "final308.jpg",
+            mimeType = "image/jpeg",
+            sizeBytes = 4L
+        )
+        assertEquals("tok-after-308", result.uploadToken)
+
+        server.takeRequest() // start
+        val firstFinalReq = server.takeRequest()
+        assertEquals("0", firstFinalReq.getHeader("X-Goog-Upload-Offset"))
+        assertEquals("ABCD", firstFinalReq.body.readUtf8())
+
+        val secondFinalReq = server.takeRequest()
+        assertEquals("2", secondFinalReq.getHeader("X-Goog-Upload-Offset"))
+        assertEquals("upload, finalize", secondFinalReq.getHeader("X-Goog-Upload-Command"))
+        assertEquals("CD", secondFinalReq.body.readUtf8())
+    }
+
+    @Test(expected = TransientApiException::class)
+    fun throwsTransientWhenFinalChunkRepeats308ExceedingRetries() = runTest {
+        val sampleFile = File(context.cacheDir, "loop_308.bin").apply {
+            writeBytes("ABCD".toByteArray())
+        }
+        val base = server.url("/").toString().trimEnd('/')
+
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-URL", "$base/up/session-loop")
+        )
+        repeat(4) {
+            server.enqueue(
+                MockResponse().setResponseCode(308)
+                    .addHeader("X-Goog-Upload-Size-Received", "0")
+            )
+        }
+
+        client.uploadResumable("tok", Uri.fromFile(sampleFile), "loop.jpg", "image/jpeg", 4L)
+    }
+
+    @Test
+    fun recoversTokenWhenQueryReportsFinalStatusWithBody() = runTest {
+        val sampleFile = File(context.cacheDir, "query_final_ok.bin").apply {
+            writeBytes("ABCD".toByteArray())
+        }
+        val base = server.url("/").toString().trimEnd('/')
+
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-URL", "$base/up/session-query-final")
+        )
+        // Interrupted after server actually finalized
+        server.enqueue(MockResponse().setResponseCode(503).setBody("interrupted"))
+        // Query reports final with token in body
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-Status", "final")
+                .addHeader("X-Goog-Upload-Size-Received", "4")
+                .setBody("recovered-final-token")
+        )
+
+        val result = client.uploadResumable(
+            accessToken = "tok",
+            contentUri = Uri.fromFile(sampleFile),
+            fileName = "final_query.jpg",
+            mimeType = "image/jpeg",
+            sizeBytes = 4L
+        )
+        assertEquals("recovered-final-token", result.uploadToken)
+    }
+
+    @Test(expected = TransientApiException::class)
+    fun throwsTransientWhenQueryReportsFinalStatusWithoutToken() = runTest {
+        val sampleFile = File(context.cacheDir, "query_final_empty.bin").apply {
+            writeBytes("ABCD".toByteArray())
+        }
+        val base = server.url("/").toString().trimEnd('/')
+
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-URL", "$base/up/session-query-empty")
+        )
+        server.enqueue(MockResponse().setResponseCode(503).setBody("interrupted"))
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-Status", "final")
+                .addHeader("X-Goog-Upload-Size-Received", "4")
+                .setBody("")
+        )
+
+        client.uploadResumable("tok", Uri.fromFile(sampleFile), "empty_final.jpg", "image/jpeg", 4L)
+    }
 }
