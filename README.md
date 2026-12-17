@@ -5,19 +5,19 @@ Aplikasi galeri & backup Android mandiri (Kotlin + Jetpack Compose) untuk perang
 ## Fitur Utama
 
 - **OAuth PKCE Non-Chrome (`AppAuth` + `EncryptedSharedPreferences`)**
-  - Menolak `com.android.chrome` (dan varian Chrome Beta/Dev/Canary) lewat `NonChromeBrowserMatcher` dan memprioritaskan Opera (`com.opera.browser`, `com.opera.touch`, `com.opera.gx`, `com.opera.mini.native`).
-  - Token & status sesi (`AuthState`) disimpan terenkripsi menggunakan Android Keystore (`EncryptedSharedPreferences`).
+  - Menolak `com.android.chrome` (dan varian Chrome Beta/Dev/Canary) serta memprioritaskan Opera (`com.opera.browser`, `com.opera.touch`, `com.opera.gx`, `com.opera.mini.native`) lewat allowlist `NonChromeBrowserMatcher` yang dipasangkan langsung ke `AuthorizationService` agar AppAuth tidak salah membuka browser lain.
+  - Token & status sesi (`AuthState`, `accountSub`) disimpan terenkripsi menggunakan Android Keystore (`EncryptedSharedPreferences`) dengan pemulihan aman jika Keystore rusak dan pencabutan token (`revoke`) saat keluar akun.
 - **Galeri Lokal & Preview Layar Penuh**
-  - Membaca foto dan video dari `MediaStore` dengan pengelompokan tanggal, filter chip per folder (`bucket`), serta badge status (`PENDING`, `UPLOADING`, `SYNCED`, `FAILED`, `LOCAL_DELETED`).
-  - Viewer layar penuh mendukung pinch-to-zoom untuk gambar dan `Media3 ExoPlayer` untuk pemutaran video.
-- **Resumable Streaming Upload & Album Otomatis**
-  - Mengunggah media secara streaming dari `ContentResolver.openInputStream` (`ContentUriRequestBody`) ke `https://photoslibrary.googleapis.com/v1/uploads`.
-  - Mengelompokkan item per nama folder lokal menjadi album Google Photos (`AlbumResolver` + `folder_album_map` di Room) dan mengirim `mediaItems:batchCreate` maksimal **50 item per request**.
-  - Menghindari duplikasi upload menggunakan `DuplicateChecker` (`mediaStoreId` dan `fingerprint`).
+  - Membaca foto dan video dari `MediaStore` dengan pengelompokan tanggal di background dispatcher, filter chip per folder, thumbnail video lewat Coil `VideoFrameDecoder`, dan dukungan akses foto parsial Android 14+.
+  - Viewer layar penuh mendukung pinch-to-zoom + pan untuk gambar dan `Media3 ExoPlayer` dengan kontrol siklus hidup penuh untuk video.
+- **Resumable Chunked Upload & Album Otomatis**
+  - Mengunggah media secara streaming dalam chunk 8 MB (`X-Goog-Upload-Command: upload` / `query` / `finalize`) menggunakan `ContentUriRequestBody` ke `https://photoslibrary.googleapis.com/v1/uploads`.
+  - Mengelompokkan item per folder menjadi album Google Photos (`AlbumResolver`) dan mengirim `mediaItems:batchCreate` secara inkremental maksimal **50 item per request**.
+  - Menghindari duplikasi upload menggunakan `DuplicateChecker` (deteksi edit in-place lewat `fingerprint` + hash konten `SHA-256`).
 - **Auto-Backup Terjadwal (WorkManager, Opsi B) & Monitored Folders**
-  - Pengaturan auto-backup berkala (6/12/24 jam) dengan opsi **Hanya via Wi-Fi**, **Hanya saat mengisi daya**, serta pemilih **Folder yang Dipantau** (`Semua Folder` atau folder tertentu).
+  - Pengaturan auto-backup berkala (6/12/24 jam) dengan opsi **Hanya via Wi-Fi**, **Hanya saat mengisi daya**, dan pemilih **Folder yang Dipantau**.
 - **Free Up Space Aman**
-  - Hanya menghapus file lokal berstatus `SYNCED` melalui dialog konfirmasi sistem `MediaStore.createDeleteRequest` (Android 11+ / API 30+) atau `ContentResolver.delete` (API 29 ke bawah), lalu menandai status `LOCAL_DELETED`.
+  - Hanya menghapus file lokal berstatus `SYNCED` yang memiliki `googleMediaItemId` valid serta lolos verifikasi ulang `MediaStore` + `SHA-256`, melalui `MediaStore.createDeleteRequest` (API 30+) atau `ContentResolver.delete` + `RecoverableSecurityException` (API 26–29), lalu menandai status `LOCAL_DELETED`.
 
 ## Persiapan Google Cloud Console (Wajib Sebelum Build APK)
 
