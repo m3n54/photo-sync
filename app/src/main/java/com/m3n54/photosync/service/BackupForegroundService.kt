@@ -16,8 +16,10 @@ import com.m3n54.photosync.data.media.MediaStoreRepository
 import com.m3n54.photosync.data.remote.PhotosApiClient
 import com.m3n54.photosync.domain.DuplicateChecker
 import com.m3n54.photosync.domain.DuplicateIndex
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -25,23 +27,29 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class BackupForegroundService : Service() {
 
-    private val exceptionHandler = CoroutineExceptionHandler { _, _ ->
-        BackupProgressBus.release()
-    }
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ -> }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val activeJob = AtomicReference<Job?>(null)
+    private val latestStartId = AtomicInteger(0)
+
+    internal var dispatcher: CoroutineDispatcher = Dispatchers.IO
+    internal var syncExecutor: (suspend (targetIds: Set<Long>, onBeforeCoordinator: () -> Unit) -> Boolean)? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId.set(startId)
+
         if (intent?.action == ACTION_STOP) {
             activeJob.getAndSet(null)?.cancel()
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf(startId)
+            stopSelf(latestStartId.get())
             return START_NOT_STICKY
         }
 
@@ -72,60 +80,76 @@ class BackupForegroundService : Service() {
         if (targetIds.isEmpty() || !BackupProgressBus.tryAcquire()) {
             val behavior = if (targetIds.isEmpty()) STOP_FOREGROUND_REMOVE else STOP_FOREGROUND_DETACH
             stopForeground(behavior)
-            stopSelf(startId)
+            stopSelf(latestStartId.get())
             return START_NOT_STICKY
         }
 
         var ranNonEmptyQueue = false
-        val job = scope.launch {
+        val handedOff = AtomicBoolean(false)
+        lateinit var job: Job
+        job = scope.launch(dispatcher, start = CoroutineStart.LAZY) {
             val wakeLock = acquireWakeLock()
             val wifiLock = acquireWifiLock()
             var localAuthManager: GoogleAuthManager? = null
             try {
-                val app = applicationContext
-                val db = SyncDatabase.getInstance(app)
-                val okHttp = OkHttpClient.Builder()
-                    .connectTimeout(30, TimeUnit.SECONDS)
-                    .writeTimeout(180, TimeUnit.SECONDS)
-                    .readTimeout(300, TimeUnit.SECONDS)
-                    .build()
-                val authManager = GoogleAuthManager(app, EncryptedAuthStore(app), okHttp)
-                localAuthManager = authManager
-                val apiClient = PhotosApiClient(okHttp, app.contentResolver)
-                val coordinator = SyncRunCoordinator(
-                    appContext = app,
-                    tokenProvider = authManager,
-                    syncItemDao = db.syncItemDao(),
-                    folderAlbumDao = db.folderAlbumDao(),
-                    apiClient = apiClient
-                )
+                val customExecutor = syncExecutor
+                if (customExecutor != null) {
+                    ranNonEmptyQueue = customExecutor(targetIds) {
+                        handedOff.set(true)
+                    }
+                } else {
+                    val app = applicationContext
+                    val db = SyncDatabase.getInstance(app)
+                    val okHttp = OkHttpClient.Builder()
+                        .connectTimeout(30, TimeUnit.SECONDS)
+                        .writeTimeout(180, TimeUnit.SECONDS)
+                        .readTimeout(300, TimeUnit.SECONDS)
+                        .build()
+                    val authManager = GoogleAuthManager(app, EncryptedAuthStore(app), okHttp)
+                    localAuthManager = authManager
+                    val apiClient = PhotosApiClient(okHttp, app.contentResolver)
+                    val coordinator = SyncRunCoordinator(
+                        appContext = app,
+                        tokenProvider = authManager,
+                        syncItemDao = db.syncItemDao(),
+                        folderAlbumDao = db.folderAlbumDao(),
+                        apiClient = apiClient
+                    )
 
-                val mediaRepo = MediaStoreRepository(contentResolver)
-                val selectedMedia = mediaRepo.loadMediaByIds(targetIds)
-                val index = DuplicateIndex.from(db.syncItemDao().getByIds(targetIds.toList()))
-                val queue = selectedMedia.filter {
-                    !DuplicateChecker.isAlreadySynced(it.mediaStoreId, it.fingerprint, index)
+                    val mediaRepo = MediaStoreRepository(contentResolver)
+                    val selectedMedia = mediaRepo.loadMediaByIds(targetIds)
+                    val index = DuplicateIndex.from(db.syncItemDao().getByIds(targetIds.toList()))
+                    val queue = selectedMedia.filter {
+                        !DuplicateChecker.isAlreadySynced(it.mediaStoreId, it.fingerprint, index)
+                    }
+                    ranNonEmptyQueue = queue.isNotEmpty()
+                    handedOff.set(true)
+                    coordinator.runWithExistingLock(queue)
                 }
-                ranNonEmptyQueue = queue.isNotEmpty()
-                coordinator.runWithExistingLock(queue)
             } finally {
-                activeJob.set(null)
+                activeJob.compareAndSet(job, null)
                 localAuthManager?.dispose()
                 runCatching { if (wifiLock?.isHeld == true) wifiLock.release() }
                 runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
                 val shouldRemoveNotif = !ranNonEmptyQueue ||
                     !MediaPermissionsHelper.hasNotificationPermission(applicationContext)
                 stopForeground(if (shouldRemoveNotif) STOP_FOREGROUND_REMOVE else STOP_FOREGROUND_DETACH)
-                stopSelf(startId)
+                stopSelf(latestStartId.get())
             }
         }
         activeJob.set(job)
+        job.invokeOnCompletion {
+            activeJob.compareAndSet(job, null)
+            if (!handedOff.get()) {
+                BackupProgressBus.release()
+            }
+        }
+        job.start()
         return START_NOT_STICKY
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         activeJob.getAndSet(null)?.cancel()
-        BackupProgressBus.release()
         stopForeground(STOP_FOREGROUND_DETACH)
         stopSelf(startId)
     }

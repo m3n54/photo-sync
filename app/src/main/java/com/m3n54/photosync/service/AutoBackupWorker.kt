@@ -102,35 +102,42 @@ class AutoBackupWorker(
     }
 
     override suspend fun doWork(): Result {
-        if (!authManager.isSignedIn()) return Result.success()
-        if (!MediaPermissionsHelper.hasMediaPermissions(applicationContext)) return Result.success()
-
-        if (!BackupProgressBus.tryAcquire()) {
-            return if (runAttemptCount >= MAX_RETRY_ATTEMPTS) Result.failure() else Result.retry()
-        }
-
         return try {
-            val settings = prefsStore.currentSettings()
-            val media = mediaCacheRepo.refresh(force = true)
-            val records = syncItemDao.getAll()
-            val queue = PendingQueueFilter.selectPendingItems(media, records, settings)
-            if (queue.isEmpty()) {
-                return Result.success()
+            if (!authManager.isSignedIn()) return Result.success()
+            if (!MediaPermissionsHelper.hasMediaPermissions(applicationContext)) return Result.success()
+
+            if (!BackupProgressBus.tryAcquire()) {
+                return if (runAttemptCount >= MAX_RETRY_ATTEMPTS) Result.failure() else Result.retry()
             }
 
-            runCatching { setForeground(getForegroundInfo()) }
-            val lastProgress = syncRunCoordinator.runWithExistingLock(queue)
-
-            when {
-                lastProgress.authRequired -> Result.success()
-                lastProgress.failedCount > 0 && lastProgress.completedCount == 0 -> {
-                    if (runAttemptCount >= MAX_RETRY_ATTEMPTS) Result.failure() else Result.retry()
+            var handedOffToCoordinator = false
+            try {
+                val settings = prefsStore.currentSettings()
+                val media = mediaCacheRepo.refresh(force = true)
+                val records = syncItemDao.getAll()
+                val queue = PendingQueueFilter.selectPendingItems(media, records, settings)
+                if (queue.isEmpty()) {
+                    return Result.success()
                 }
-                else -> Result.success()
+
+                runCatching { setForeground(getForegroundInfo()) }
+                handedOffToCoordinator = true
+                val lastProgress = syncRunCoordinator.runWithExistingLock(queue)
+
+                when {
+                    lastProgress.authRequired -> Result.success()
+                    lastProgress.failedCount > 0 && lastProgress.completedCount == 0 -> {
+                        if (runAttemptCount >= MAX_RETRY_ATTEMPTS) Result.failure() else Result.retry()
+                    }
+                    else -> Result.success()
+                }
+            } finally {
+                if (!handedOffToCoordinator) {
+                    BackupProgressBus.release()
+                }
             }
         } finally {
             if (disposeAuthOnFinish) authManager.dispose()
-            BackupProgressBus.release()
         }
     }
 

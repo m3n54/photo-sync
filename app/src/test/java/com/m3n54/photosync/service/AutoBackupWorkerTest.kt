@@ -2,6 +2,7 @@ package com.m3n54.photosync.service
 
 import android.Manifest
 import android.app.Application
+import android.provider.MediaStore
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.ListenableWorker
 import androidx.work.WorkerFactory
@@ -29,12 +30,14 @@ import net.openid.appauth.TokenResponse
 import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
+import org.robolectric.fakes.RoboCursor
 
 @RunWith(RobolectricTestRunner::class)
 class AutoBackupWorkerTest {
@@ -121,6 +124,98 @@ class AutoBackupWorkerTest {
             })
             .build()
         assertEquals(ListenableWorker.Result.failure(), exhaustedWorker.doWork())
+        authManager.dispose()
+    }
+
+    @Test
+    fun releasesLockWhenQueueIsEmptyAndRunsCoordinatorCleanlyWhenNonEmpty() = runTest {
+        Shadows.shadowOf(app).grantPermissions(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO
+        )
+        val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+        val serviceConfig = AuthorizationServiceConfiguration(
+            android.net.Uri.parse("https://accounts.google.com/o/oauth2/v2/auth"),
+            android.net.Uri.parse("https://oauth2.googleapis.com/token")
+        )
+        val req = AuthorizationRequest.Builder(
+            serviceConfig, "123-abc.apps.googleusercontent.com",
+            ResponseTypeValues.CODE, android.net.Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect")
+        ).build()
+        val resp = AuthorizationResponse.Builder(req).setAuthorizationCode("c").build()
+        val state = AuthState(resp, null)
+        val tok = TokenResponse.Builder(
+            TokenRequest.Builder(serviceConfig, "123-abc.apps.googleusercontent.com")
+                .setGrantType("authorization_code").setAuthorizationCode("c")
+                .setRedirectUri(android.net.Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect")).build()
+        ).setAccessToken("at").setAccessTokenExpirationTime(System.currentTimeMillis() + 60_000L).build()
+        state.update(tok, null)
+        store.saveAuthState(state)
+
+        val authManager = GoogleAuthManager(app, store, OkHttpClient())
+        val db = SyncDatabase.getInstance(app)
+        db.syncItemDao().clearAll()
+        val mediaRepo = MediaStoreRepository(app.contentResolver)
+        val cacheRepo = MediaCacheRepository(mediaRepo)
+        val prefs = SyncPreferencesStore.getInstance(app)
+        val dummyGateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String, contentUri: android.net.Uri, fileName: String,
+                mimeType: String, sizeBytes: Long, onProgress: (Long, Long) -> Unit
+            ) = UploadResult("t", "s")
+            override suspend fun listAppAlbums(accessToken: String) = emptyList<RemoteAlbumInfo>()
+            override suspend fun createAlbum(accessToken: String, title: String) = RemoteAlbumInfo("a", title)
+            override suspend fun batchCreateMediaItems(
+                accessToken: String, albumId: String?, items: List<BatchUploadItem>
+            ) = items.map { BatchCreateOutcome(it.uploadToken, true, "remote-${it.fileName}", null) }
+        }
+        val coordinator = SyncRunCoordinator(app, authManager, db.syncItemDao(), db.folderAlbumDao(), dummyGateway)
+
+        val emptyWorker = TestListenableWorkerBuilder<AutoBackupWorker>(app)
+            .setWorkerFactory(object : WorkerFactory() {
+                override fun createWorker(
+                    appContext: android.content.Context,
+                    workerClassName: String,
+                    workerParameters: WorkerParameters
+                ) = AutoBackupWorker(appContext, workerParameters, authManager, db.syncItemDao(), prefs, cacheRepo, coordinator)
+            })
+            .build()
+
+        assertEquals(ListenableWorker.Result.success(), emptyWorker.doWork())
+        assertFalse(BackupProgressBus.isSyncActive())
+
+        val cursor = RoboCursor().apply {
+            setColumnNames(
+                listOf(
+                    MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+                    MediaStore.MediaColumns.MIME_TYPE,
+                    MediaStore.MediaColumns.SIZE,
+                    "datetaken",
+                    MediaStore.MediaColumns.DATE_MODIFIED
+                )
+            )
+            setResults(
+                arrayOf(
+                    arrayOf(42L, "IMG_42.jpg", "Camera", "image/jpeg", 1024L, 1_700_000_000_000L, 1_700_000_000L)
+                )
+            )
+        }
+        Shadows.shadowOf(app.contentResolver).setCursor(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cursor)
+
+        val nonEmptyWorker = TestListenableWorkerBuilder<AutoBackupWorker>(app)
+            .setWorkerFactory(object : WorkerFactory() {
+                override fun createWorker(
+                    appContext: android.content.Context,
+                    workerClassName: String,
+                    workerParameters: WorkerParameters
+                ) = AutoBackupWorker(appContext, workerParameters, authManager, db.syncItemDao(), prefs, cacheRepo, coordinator)
+            })
+            .build()
+
+        assertEquals(ListenableWorker.Result.success(), nonEmptyWorker.doWork())
+        assertFalse(BackupProgressBus.isSyncActive())
         authManager.dispose()
     }
 }
