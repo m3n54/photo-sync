@@ -5,7 +5,6 @@ import com.m3n54.photosync.data.local.SyncItemDao
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedItemEntity
 import com.m3n54.photosync.data.media.LocalMediaItem
-import com.m3n54.photosync.data.remote.BatchUploadItem
 import com.m3n54.photosync.data.remote.PhotosApiClient
 
 data class SyncProgress(
@@ -61,7 +60,7 @@ class SyncEngine(
                                 fileName = item.displayName,
                                 mimeType = item.mimeType,
                                 sizeBytes = item.sizeBytes
-                            )
+                            ).uploadToken
                         }
                     }
                     uploaded.add(UploadedEntry(item, uploadToken))
@@ -85,7 +84,7 @@ class SyncEngine(
 
                 for (chunk in entries.chunked(50)) {
                     try {
-                        var results = emptyList<com.m3n54.photosync.data.remote.BatchCreateResultItem>()
+                        var results = emptyList<BatchCreateOutcome>()
                         retryPolicy.execute {
                             tokenProvider { token ->
                                 results = apiClient.batchCreateMediaItems(
@@ -98,13 +97,13 @@ class SyncEngine(
 
                         chunk.forEachIndexed { idx, entry ->
                             val res = results.getOrNull(idx)
-                            val ok = res?.status?.isSuccess() == true
+                            val ok = res?.success == true
                             if (ok) {
                                 completed++
                                 upsertStatus(
                                     entry.item,
                                     SyncStatus.SYNCED,
-                                    res?.mediaItem?.id,
+                                    res?.mediaItemId,
                                     albumId,
                                     null
                                 )
@@ -115,7 +114,7 @@ class SyncEngine(
                                     SyncStatus.FAILED,
                                     null,
                                     albumId,
-                                    res?.status?.message ?: "batchCreate ditolak"
+                                    res?.errorMessage ?: "batchCreate ditolak"
                                 )
                             }
                         }

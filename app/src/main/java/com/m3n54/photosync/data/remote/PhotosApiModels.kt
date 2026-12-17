@@ -24,11 +24,6 @@ data class NewAlbumPayload(
     val title: String
 )
 
-data class BatchUploadItem(
-    val fileName: String,
-    val uploadToken: String
-)
-
 @Serializable
 data class BatchCreateRequest(
     val albumId: String? = null,
@@ -64,8 +59,13 @@ data class ApiStatus(
     val code: Int? = null,
     val message: String? = null
 ) {
-    fun isSuccess(): Boolean = (code == null || code == 0) &&
-        (message == null || message.equals("Success", ignoreCase = true) || message.equals("OK", ignoreCase = true))
+    fun isSuccess(): Boolean {
+        val codeOk = code == null || code == 0
+        val messageOk = message.equals("Success", ignoreCase = true) ||
+            message.equals("OK", ignoreCase = true)
+        if (code == 0) return message == null || messageOk
+        return codeOk && messageOk
+    }
 }
 
 @Serializable

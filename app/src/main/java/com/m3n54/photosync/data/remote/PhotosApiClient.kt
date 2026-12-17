@@ -2,80 +2,172 @@ package com.m3n54.photosync.data.remote
 
 import android.content.ContentResolver
 import android.net.Uri
+import com.m3n54.photosync.data.media.ContentHasher
 import com.m3n54.photosync.domain.AuthExpiredException
+import com.m3n54.photosync.domain.BatchCreateOutcome
+import com.m3n54.photosync.domain.BatchUploadItem
+import com.m3n54.photosync.domain.HttpApiException
+import com.m3n54.photosync.domain.PhotosRemoteGateway
+import com.m3n54.photosync.domain.RemoteAlbumInfo
+import com.m3n54.photosync.domain.TransientApiException
+import com.m3n54.photosync.domain.UploadResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import java.io.IOException
 
 class PhotosApiClient(
     private val httpClient: OkHttpClient,
     private val contentResolver: ContentResolver,
-    private val baseUrl: String = "https://photoslibrary.googleapis.com"
-) {
+    private val baseUrl: String = "https://photoslibrary.googleapis.com",
+    private val chunkSizeBytes: Long = DEFAULT_CHUNK_SIZE_BYTES
+) : PhotosRemoteGateway {
+
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val baseHttpUrl = baseUrl.toHttpUrl()
 
-    suspend fun uploadResumable(
+    override suspend fun uploadResumable(
         accessToken: String,
         contentUri: Uri,
         fileName: String,
         mimeType: String,
         sizeBytes: Long,
-        onProgress: (Long, Long) -> Unit = { _, _ -> }
-    ): String = withContext(Dispatchers.IO) {
+        onProgress: (Long, Long) -> Unit
+    ): UploadResult = withContext(Dispatchers.IO) {
+        val actualSize = resolveExactSize(contentUri, sizeBytes)
+        val safeMime = sanitizeMimeType(mimeType)
+        val safeHeaderName = sanitizeAsciiHeaderValue(fileName)
+
+        val session = startUploadSession(
+            accessToken = accessToken,
+            safeHeaderName = safeHeaderName,
+            safeMime = safeMime,
+            totalSize = actualSize
+        )
+
+        val effectiveChunkSize = alignChunkSize(chunkSizeBytes, session.granularity)
+        val expectedSha = ContentHasher.sha256(contentResolver, contentUri)
+
+        val uploadContext = currentCoroutineContext()
+        var offset = 0L
+        var attemptsOnSession = 0
+        while (offset < actualSize) {
+            val remaining = actualSize - offset
+            val partLength = minOf(effectiveChunkSize, remaining)
+            val isFinal = (offset + partLength) >= actualSize
+            val command = if (isFinal) "upload, finalize" else "upload"
+
+            val body = ContentUriRequestBody(
+                contentResolver = contentResolver,
+                uri = contentUri,
+                mimeType = safeMime,
+                offset = offset,
+                length = partLength,
+                isCancelled = { !uploadContext.isActive },
+                onProgress = { chunkWritten -> onProgress(offset + chunkWritten, actualSize) }
+            )
+            val uploadRequest = Request.Builder()
+                .url(session.uploadUrl)
+                .header("Authorization", "Bearer $accessToken")
+                .header("X-Goog-Upload-Command", command)
+                .header("X-Goog-Upload-Offset", offset.toString())
+                .post(body)
+                .build()
+
+            try {
+                val tokenResult = httpClient.newCall(uploadRequest).awaitResponse().use { resp ->
+                    if (resp.code == 308 && !isFinal) {
+                        null
+                    } else {
+                        ensureSuccess(resp, "Upload bytes")
+                        if (isFinal) {
+                            resp.body?.string()?.takeIf { it.isNotBlank() }
+                                ?: throw IllegalStateException("Upload token kosong")
+                        } else {
+                            null
+                        }
+                    }
+                }
+                offset += partLength
+                attemptsOnSession = 0
+                if (tokenResult != null) {
+                    return@withContext UploadResult(uploadToken = tokenResult, contentSha256 = expectedSha)
+                }
+            } catch (ex: Exception) {
+                if (ex !is TransientApiException && ex !is IOException) throw ex
+                attemptsOnSession++
+                if (attemptsOnSession >= MAX_SESSION_QUERY_RETRIES) throw ex
+                offset = queryUploadOffset(accessToken, session.uploadUrl).coerceIn(0L, actualSize)
+            }
+        }
+
+        throw IllegalStateException("Upload selesai tanpa menerima uploadToken")
+    }
+
+    private data class UploadSession(val uploadUrl: String, val granularity: Long)
+
+    private suspend fun startUploadSession(
+        accessToken: String,
+        safeHeaderName: String,
+        safeMime: String,
+        totalSize: Long
+    ): UploadSession {
         val startRequest = Request.Builder()
             .url("$baseUrl/v1/uploads")
             .header("Authorization", "Bearer $accessToken")
             .header("Content-Length", "0")
             .header("X-Goog-Upload-Command", "start")
-            .header("X-Goog-Upload-Content-Type", mimeType)
-            .header("X-Goog-Upload-File-Name", fileName)
+            .header("X-Goog-Upload-Content-Type", safeMime)
+            .header("X-Goog-Upload-File-Name", safeHeaderName)
             .header("X-Goog-Upload-Protocol", "resumable")
-            .header("X-Goog-Upload-Raw-Size", sizeBytes.toString())
+            .header("X-Goog-Upload-Raw-Size", totalSize.toString())
             .post(ByteArray(0).toRequestBody(null))
             .build()
 
-        val uploadUrl = httpClient.newCall(startRequest).execute().use { resp ->
+        return httpClient.newCall(startRequest).awaitResponse().use { resp ->
             ensureSuccess(resp, "Start resumable upload")
-            resp.header("X-Goog-Upload-URL")
+            val rawUrl = resp.header("X-Goog-Upload-URL")
                 ?: throw IllegalStateException("Header X-Goog-Upload-URL tidak ditemukan")
-        }
-
-        val body = ContentUriRequestBody(
-            contentResolver = contentResolver,
-            uri = contentUri,
-            mimeType = mimeType,
-            sizeBytes = sizeBytes,
-            onProgress = onProgress
-        )
-        val uploadRequest = Request.Builder()
-            .url(uploadUrl)
-            .header("Authorization", "Bearer $accessToken")
-            .header("X-Goog-Upload-Command", "upload, finalize")
-            .header("X-Goog-Upload-Offset", "0")
-            .post(body)
-            .build()
-
-        httpClient.newCall(uploadRequest).execute().use { resp ->
-            ensureSuccess(resp, "Upload bytes")
-            resp.body?.string()?.takeIf { it.isNotBlank() }
-                ?: throw IllegalStateException("Upload token kosong")
+            val validatedUrl = validateUploadUrl(rawUrl)
+            val granularity = resp.header("X-Goog-Upload-Chunk-Granularity")?.toLongOrNull() ?: 1L
+            UploadSession(validatedUrl, granularity)
         }
     }
 
-    suspend fun listAppAlbums(accessToken: String): List<RemoteAlbum> = withContext(Dispatchers.IO) {
-        val all = mutableListOf<RemoteAlbum>()
+    private suspend fun queryUploadOffset(accessToken: String, uploadUrl: String): Long {
+        val queryReq = Request.Builder()
+            .url(uploadUrl)
+            .header("Authorization", "Bearer $accessToken")
+            .header("X-Goog-Upload-Command", "query")
+            .post(ByteArray(0).toRequestBody(null))
+            .build()
+
+        return httpClient.newCall(queryReq).awaitResponse().use { resp ->
+            ensureSuccess(resp, "Query resumable upload")
+            resp.header("X-Goog-Upload-Size-Received")?.toLongOrNull() ?: 0L
+        }
+    }
+
+    override suspend fun listAppAlbums(accessToken: String): List<RemoteAlbumInfo> = withContext(Dispatchers.IO) {
+        val all = mutableListOf<RemoteAlbumInfo>()
         var pageToken: String? = null
+        val seenTokens = mutableSetOf<String>()
 
         do {
             val urlBuilder = StringBuilder("$baseUrl/v1/albums?pageSize=50")
             if (!pageToken.isNullOrBlank()) {
+                if (!seenTokens.add(pageToken)) break
                 urlBuilder.append("&pageToken=").append(Uri.encode(pageToken))
             }
             val request = Request.Builder()
@@ -84,19 +176,19 @@ class PhotosApiClient(
                 .get()
                 .build()
 
-            val parsed = httpClient.newCall(request).execute().use { resp ->
+            val parsed = httpClient.newCall(request).awaitResponse().use { resp ->
                 ensureSuccess(resp, "List albums")
                 val raw = resp.body?.string().orEmpty()
                 json.decodeFromString<ListAlbumsResponse>(raw)
             }
-            all.addAll(parsed.albums)
+            all.addAll(parsed.albums.map { RemoteAlbumInfo(id = it.id, title = it.title) })
             pageToken = parsed.nextPageToken
-        } while (!pageToken.isNullOrBlank())
+        } while (!pageToken.isNullOrBlank() && seenTokens.size < MAX_ALBUM_PAGES)
 
         all
     }
 
-    suspend fun createAlbum(accessToken: String, title: String): RemoteAlbum = withContext(Dispatchers.IO) {
+    override suspend fun createAlbum(accessToken: String, title: String): RemoteAlbumInfo = withContext(Dispatchers.IO) {
         val payload = json.encodeToString(CreateAlbumRequest(NewAlbumPayload(title)))
         val request = Request.Builder()
             .url("$baseUrl/v1/albums")
@@ -104,19 +196,20 @@ class PhotosApiClient(
             .post(payload.toRequestBody(jsonMediaType))
             .build()
 
-        httpClient.newCall(request).execute().use { resp ->
+        httpClient.newCall(request).awaitResponse().use { resp ->
             ensureSuccess(resp, "Create album")
             val raw = resp.body?.string().orEmpty()
-            json.decodeFromString<RemoteAlbum>(raw)
+            val album = json.decodeFromString<RemoteAlbum>(raw)
+            RemoteAlbumInfo(id = album.id, title = album.title)
         }
     }
 
-    suspend fun batchCreateMediaItems(
+    override suspend fun batchCreateMediaItems(
         accessToken: String,
         albumId: String?,
         items: List<BatchUploadItem>
-    ): List<BatchCreateResultItem> = withContext(Dispatchers.IO) {
-        require(items.size <= 50) { "Maksimal 50 item per batchCreate" }
+    ): List<BatchCreateOutcome> = withContext(Dispatchers.IO) {
+        require(items.isNotEmpty() && items.size <= 50) { "Jumlah item batchCreate harus 1..50" }
         val payload = json.encodeToString(
             BatchCreateRequest(
                 albumId = albumId,
@@ -131,21 +224,82 @@ class PhotosApiClient(
             .post(payload.toRequestBody(jsonMediaType))
             .build()
 
-        httpClient.newCall(request).execute().use { resp ->
+        httpClient.newCall(request).awaitResponse().use { resp ->
             ensureSuccess(resp, "batchCreate")
             val raw = resp.body?.string().orEmpty()
-            json.decodeFromString<BatchCreateResponse>(raw).newMediaItemResults
+            json.decodeFromString<BatchCreateResponse>(raw).newMediaItemResults.map { item ->
+                val ok = item.status?.isSuccess() == true && !item.mediaItem?.id.isNullOrBlank()
+                BatchCreateOutcome(
+                    uploadToken = item.uploadToken,
+                    success = ok,
+                    mediaItemId = item.mediaItem?.id,
+                    errorMessage = item.status?.message ?: if (!ok) "batchCreate ditolak" else null
+                )
+            }
         }
+    }
+
+    private fun resolveExactSize(uri: Uri, fallbackSize: Long): Long {
+        val afdSize = runCatching {
+            contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+        }.getOrNull()
+        return if (afdSize != null && afdSize > 0L) afdSize else fallbackSize
+    }
+
+    private fun validateUploadUrl(rawUrl: String): String {
+        val parsed = rawUrl.toHttpUrlOrNull()
+            ?: throw IllegalStateException("X-Goog-Upload-URL tidak valid")
+        val schemeOk = if (baseHttpUrl.isHttps) parsed.isHttps else parsed.scheme == baseHttpUrl.scheme
+        val hostOk = parsed.host == baseHttpUrl.host || parsed.host.endsWith(".googleapis.com")
+        if (!schemeOk || !hostOk) {
+            throw IllegalStateException("Host/scheme X-Goog-Upload-URL ditolak: ${parsed.host}")
+        }
+        return rawUrl
+    }
+
+    private fun sanitizeAsciiHeaderValue(raw: String): String {
+        val ascii = buildString(raw.length) {
+            for (ch in raw) {
+                if (ch.code in 0x20..0x7E) append(ch)
+                else if (ch == '\t') append(' ')
+                else if (ch !in listOf('\r', '\n')) append('_')
+            }
+        }.trim()
+        return ascii.ifBlank { "media_upload" }.take(200)
+    }
+
+    private fun sanitizeMimeType(raw: String): String {
+        return if (MIME_REGEX.matches(raw.trim())) raw.trim() else "application/octet-stream"
+    }
+
+    private fun alignChunkSize(requested: Long, granularity: Long): Long {
+        if (granularity <= 1L) return requested
+        val multiple = maxOf(1L, requested / granularity)
+        return multiple * granularity
     }
 
     private fun ensureSuccess(resp: Response, operation: String) {
         if (resp.isSuccessful) return
         val code = resp.code
-        val errBody = resp.body?.string().orEmpty()
+        val errBody = runCatching {
+            resp.peekBody(MAX_ERROR_PEEK_BYTES).string()
+                .replace(Regex("[\\r\\n]+"), " ")
+                .trim()
+                .take(MAX_ERROR_CHARS)
+        }.getOrDefault("")
         if (code == 401) throw AuthExpiredException("$operation: HTTP 401 Unauthorized")
         if (code == 429 || code in 500..599) {
-            throw com.m3n54.photosync.domain.TransientApiException(code, "$operation: HTTP $code $errBody")
+            throw TransientApiException(code, "$operation: HTTP $code $errBody")
         }
-        throw IllegalStateException("$operation gagal (HTTP $code): $errBody")
+        throw HttpApiException(code, "$operation gagal (HTTP $code): $errBody")
+    }
+
+    private companion object {
+        const val DEFAULT_CHUNK_SIZE_BYTES = 8L * 1024L * 1024L
+        const val MAX_SESSION_QUERY_RETRIES = 3
+        const val MAX_ALBUM_PAGES = 100
+        const val MAX_ERROR_PEEK_BYTES = 512L
+        const val MAX_ERROR_CHARS = 240
+        val MIME_REGEX = Regex("^[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+$")
     }
 }

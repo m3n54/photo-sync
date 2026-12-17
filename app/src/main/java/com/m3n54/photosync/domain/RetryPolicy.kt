@@ -1,6 +1,6 @@
 package com.m3n54.photosync.domain
 
-import com.m3n54.photosync.domain.AuthExpiredException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import java.io.IOException
 
@@ -17,7 +17,11 @@ class RetryPolicy(
         repeat(maxAttempts) { attempt ->
             try {
                 return block()
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (ex: AuthExpiredException) {
+                throw ex
+            } catch (ex: HttpApiException) {
                 throw ex
             } catch (ex: TransientApiException) {
                 lastError = ex

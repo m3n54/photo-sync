@@ -1,31 +1,42 @@
 package com.m3n54.photosync.data.remote
 
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import com.m3n54.photosync.domain.AuthExpiredException
+import com.m3n54.photosync.domain.BatchUploadItem
+import com.m3n54.photosync.domain.HttpApiException
+import com.m3n54.photosync.domain.TransientApiException
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 class PhotosApiClientTest {
 
     private lateinit var server: MockWebServer
     private lateinit var client: PhotosApiClient
+    private lateinit var context: android.content.Context
 
     @Before
     fun setup() {
         server = MockWebServer()
         server.start()
+        context = ApplicationProvider.getApplicationContext()
         client = PhotosApiClient(
             httpClient = OkHttpClient(),
-            contentResolver = ApplicationProvider.getApplicationContext<android.content.Context>().contentResolver,
-            baseUrl = server.url("/").toString().trimEnd('/')
+            contentResolver = context.contentResolver,
+            baseUrl = server.url("/").toString().trimEnd('/'),
+            chunkSizeBytes = 4L
         )
     }
 
@@ -35,18 +46,12 @@ class PhotosApiClientTest {
     }
 
     @Test
-    fun createsAlbumAndBatchesMediaItems() = runTest {
+    fun createsAlbumAndBatchesMediaItemsWithTokenMatching() = runTest {
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"id":"album-123","title":"Camera"}"""))
         server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody("""{"id":"album-123","title":"Camera"}""")
-        )
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setBody(
-                    """{"newMediaItemResults":[{"uploadToken":"tok-1","status":{"message":"Success"},"mediaItem":{"id":"media-1"}}]}"""
-                )
+            MockResponse().setResponseCode(200).setBody(
+                """{"newMediaItemResults":[{"uploadToken":"tok-1","status":{"message":"Success"},"mediaItem":{"id":"media-1"}},{"uploadToken":"tok-2","status":{}}]}"""
+            )
         )
 
         val album = client.createAlbum("access-tok", "Camera")
@@ -55,9 +60,115 @@ class PhotosApiClientTest {
         val results = client.batchCreateMediaItems(
             accessToken = "access-tok",
             albumId = album.id,
-            items = listOf(BatchUploadItem("IMG_1.jpg", "tok-1"))
+            items = listOf(BatchUploadItem("IMG_1.jpg", "tok-1"), BatchUploadItem("IMG_2.jpg", "tok-2"))
         )
-        assertEquals(1, results.size)
-        assertEquals("media-1", results.first().mediaItem?.id)
+        assertEquals(2, results.size)
+        assertTrue(results[0].success)
+        assertEquals("media-1", results[0].mediaItemId)
+        assertFalse(results[1].success)
+    }
+
+    @Test
+    fun uploadsInChunksSanitizesNonAsciiHeaderAndResumesFromQueryOffset() = runTest {
+        val sampleFile = File(context.cacheDir, "chunked_test.bin").apply {
+            writeBytes("ABCDEFGHIJ".toByteArray()) // 10 bytes
+        }
+        val base = server.url("/").toString().trimEnd('/')
+
+        // 1. start session with granularity = 4
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-URL", "$base/up/session-1")
+                .addHeader("X-Goog-Upload-Chunk-Granularity", "4")
+        )
+        // 2. chunk 0..3 -> 308 Resume Incomplete
+        server.enqueue(MockResponse().setResponseCode(308))
+        // 3. chunk 4..7 -> simulated 503 transient interruption
+        server.enqueue(MockResponse().setResponseCode(503).setBody("try again"))
+        // 4. resume query reports 4 bytes already received
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-Status", "active")
+                .addHeader("X-Goog-Upload-Size-Received", "4")
+        )
+        // 5. re-upload chunk 4..7 -> 308
+        server.enqueue(MockResponse().setResponseCode(308))
+        // 6. final chunk 8..9 -> 200 final token
+        server.enqueue(MockResponse().setResponseCode(200).setBody("final-upload-token"))
+
+        val progressEvents = mutableListOf<Long>()
+        val result = client.uploadResumable(
+            accessToken = "tok",
+            contentUri = Uri.fromFile(sampleFile),
+            fileName = "Foto Ulang Tahun 🎂.jpg\r\n",
+            mimeType = "image/jpeg",
+            sizeBytes = 10L,
+            onProgress = { written, _ -> progressEvents.add(written) }
+        )
+
+        assertEquals("final-upload-token", result.uploadToken)
+        assertTrue(result.contentSha256.length == 64)
+        assertEquals(10L, progressEvents.last())
+
+        val startReq = server.takeRequest()
+        val headerFileName = startReq.getHeader("X-Goog-Upload-File-Name").orEmpty()
+        assertFalse(headerFileName.contains("🎂"))
+        assertFalse(headerFileName.contains("\n"))
+
+        server.takeRequest() // chunk 0..3
+        server.takeRequest() // failed chunk 4..7
+        val queryReq = server.takeRequest()
+        assertEquals("query", queryReq.getHeader("X-Goog-Upload-Command"))
+        val resumedChunkReq = server.takeRequest()
+        assertEquals("4", resumedChunkReq.getHeader("X-Goog-Upload-Offset"))
+        assertEquals("EFGH", resumedChunkReq.body.readUtf8())
+        val finalChunkReq = server.takeRequest()
+        assertEquals("8", finalChunkReq.getHeader("X-Goog-Upload-Offset"))
+        assertEquals("upload, finalize", finalChunkReq.getHeader("X-Goog-Upload-Command"))
+        assertEquals("IJ", finalChunkReq.body.readUtf8())
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun rejectsUntrustedUploadUrlHost() = runTest {
+        val sampleFile = File(context.cacheDir, "untrusted.bin").apply { writeBytes(byteArrayOf(1, 2)) }
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-URL", "http://evil.example.com/steal")
+        )
+        client.uploadResumable("tok", Uri.fromFile(sampleFile), "a.jpg", "image/jpeg", 2L)
+    }
+
+    @Test(expected = AuthExpiredException::class)
+    fun maps401ToAuthExpiredException() = runTest {
+        server.enqueue(MockResponse().setResponseCode(401).setBody("unauthorized"))
+        client.listAppAlbums("bad-tok")
+    }
+
+    @Test(expected = TransientApiException::class)
+    fun maps429ToTransientApiException() = runTest {
+        server.enqueue(MockResponse().setResponseCode(429).setBody("rate limited"))
+        client.createAlbum("tok", "Camera")
+    }
+
+    @Test(expected = HttpApiException::class)
+    fun maps400ToHttpApiExceptionWithCappedBody() = runTest {
+        val hugeBody = "x".repeat(4000)
+        server.enqueue(MockResponse().setResponseCode(400).setBody(hugeBody))
+        try {
+            client.createAlbum("tok", "Camera")
+        } catch (ex: HttpApiException) {
+            assertEquals(400, ex.statusCode)
+            assertTrue(ex.message!!.length < 400)
+            throw ex
+        }
+    }
+
+    @Test
+    fun paginatesAlbumsAndStopsOnRepeatedNextPageToken() = runTest {
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"albums":[{"id":"a1","title":"One"}],"nextPageToken":"p2"}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"albums":[{"id":"a2","title":"Two"}],"nextPageToken":"p2"}"""))
+
+        val albums = client.listAppAlbums("tok")
+        assertEquals(2, albums.size)
     }
 }
