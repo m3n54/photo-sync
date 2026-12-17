@@ -9,6 +9,7 @@ import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.media.LocalMediaItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
+import java.io.IOException
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -234,5 +235,49 @@ class SyncEngineTest {
         assertEquals(1, lastProgress.failedCount)
         assertEquals(1, db.syncItemDao().getByStatus(SyncStatus.SYNCED).size)
         assertEquals(1, db.syncItemDao().getByStatus(SyncStatus.FAILED).size)
+    }
+
+    @Test
+    fun flushesFailedUploadsWhenLaterItemInSameChunkThrowsAuthExpired() = runTest {
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ): UploadResult {
+                if (fileName == "IMG_1.jpg") throw IOException("corrupt stream")
+                throw AuthExpiredException("expired")
+            }
+
+            override suspend fun listAppAlbums(accessToken: String) = listOf(RemoteAlbumInfo("alb", "Camera"))
+            override suspend fun createAlbum(accessToken: String, title: String) = RemoteAlbumInfo("alb", title)
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ) = emptyList<BatchCreateOutcome>()
+        }
+
+        val engine = SyncEngine(
+            tokenProvider = passThroughTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L)
+        )
+
+        var lastProgress = SyncProgress()
+        engine.syncItems(items(2)) { lastProgress = it }
+
+        assertTrue(lastProgress.authRequired)
+        assertFalse(lastProgress.isRunning)
+        assertEquals(0, db.syncItemDao().getByStatus(SyncStatus.UPLOADING).size)
+        val failed = db.syncItemDao().getByStatus(SyncStatus.FAILED)
+        val pending = db.syncItemDao().getByStatus(SyncStatus.PENDING)
+        assertEquals(listOf(1L), failed.map { it.mediaStoreId })
+        assertEquals(listOf(2L), pending.map { it.mediaStoreId })
     }
 }

@@ -79,68 +79,73 @@ class SyncEngine(
                     syncItemDao.upsertAll(uploadingEntities)
 
                     val failedUploadEntities = mutableListOf<SyncedItemEntity>()
-                    for (item in chunk) {
-                        processedIndex++
-                        var lastEmitMs = 0L
-                        onProgress(
-                            SyncProgress(
-                                isRunning = true,
-                                currentIndex = processedIndex,
-                                totalCount = items.size,
-                                currentFileName = item.displayName,
-                                currentBytesUploaded = 0L,
-                                currentBytesTotal = item.sizeBytes,
-                                completedCount = completed,
-                                failedCount = failed
+                    try {
+                        for (item in chunk) {
+                            processedIndex++
+                            var lastEmitMs = 0L
+                            onProgress(
+                                SyncProgress(
+                                    isRunning = true,
+                                    currentIndex = processedIndex,
+                                    totalCount = items.size,
+                                    currentFileName = item.displayName,
+                                    currentBytesUploaded = 0L,
+                                    currentBytesTotal = item.sizeBytes,
+                                    completedCount = completed,
+                                    failedCount = failed
+                                )
                             )
-                        )
-                        try {
-                            var uploadResult: UploadResult? = null
-                            retryPolicy.execute {
-                                tokenProvider.withFreshAccessToken { token ->
-                                    uploadResult = apiClient.uploadResumable(
-                                        accessToken = token,
-                                        contentUri = item.contentUri,
-                                        fileName = item.displayName,
-                                        mimeType = item.mimeType,
-                                        sizeBytes = item.sizeBytes
-                                    ) { uploadedBytes, totalBytes ->
-                                        val now = System.currentTimeMillis()
-                                        if (now - lastEmitMs >= PROGRESS_THROTTLE_MS || uploadedBytes >= totalBytes) {
-                                            lastEmitMs = now
-                                            onProgress(
-                                                SyncProgress(
-                                                    isRunning = true,
-                                                    currentIndex = processedIndex,
-                                                    totalCount = items.size,
-                                                    currentFileName = item.displayName,
-                                                    currentBytesUploaded = uploadedBytes,
-                                                    currentBytesTotal = totalBytes,
-                                                    completedCount = completed,
-                                                    failedCount = failed
+                            try {
+                                var uploadResult: UploadResult? = null
+                                retryPolicy.execute {
+                                    tokenProvider.withFreshAccessToken { token ->
+                                        uploadResult = apiClient.uploadResumable(
+                                            accessToken = token,
+                                            contentUri = item.contentUri,
+                                            fileName = item.displayName,
+                                            mimeType = item.mimeType,
+                                            sizeBytes = item.sizeBytes
+                                        ) { uploadedBytes, totalBytes ->
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastEmitMs >= PROGRESS_THROTTLE_MS || uploadedBytes >= totalBytes) {
+                                                lastEmitMs = now
+                                                onProgress(
+                                                    SyncProgress(
+                                                        isRunning = true,
+                                                        currentIndex = processedIndex,
+                                                        totalCount = items.size,
+                                                        currentFileName = item.displayName,
+                                                        currentBytesUploaded = uploadedBytes,
+                                                        currentBytesTotal = totalBytes,
+                                                        completedCount = completed,
+                                                        failedCount = failed
+                                                    )
                                                 )
-                                            )
+                                            }
                                         }
                                     }
                                 }
+                                val result = uploadResult ?: throw IllegalStateException("Upload token kosong")
+                                uploadedChunk.add(UploadedEntry(item, result.uploadToken, result.contentSha256))
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (authEx: AuthExpiredException) {
+                                authRequired = true
+                                throw authEx
+                            } catch (err: Exception) {
+                                failed++
+                                inFlightItems.remove(item.mediaStoreId)
+                                failedUploadEntities.add(
+                                    entity(item, SyncStatus.FAILED, null, albumId, err.message ?: "Upload gagal", null)
+                                )
                             }
-                            val result = uploadResult ?: throw IllegalStateException("Upload token kosong")
-                            uploadedChunk.add(UploadedEntry(item, result.uploadToken, result.contentSha256))
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (authEx: AuthExpiredException) {
-                            authRequired = true
-                            throw authEx
-                        } catch (err: Exception) {
-                            failed++
-                            inFlightItems.remove(item.mediaStoreId)
-                            failedUploadEntities.add(
-                                entity(item, SyncStatus.FAILED, null, albumId, err.message ?: "Upload gagal", null)
-                            )
                         }
-                    }
-                    if (failedUploadEntities.isNotEmpty()) {
-                        syncItemDao.upsertAll(failedUploadEntities)
+                    } finally {
+                        withContext(NonCancellable) {
+                            if (failedUploadEntities.isNotEmpty()) {
+                                syncItemDao.upsertAll(failedUploadEntities)
+                            }
+                        }
                     }
 
                     if (uploadedChunk.isEmpty()) continue
