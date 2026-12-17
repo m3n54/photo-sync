@@ -13,6 +13,12 @@ interface FolderAlbumDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: FolderAlbumEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<FolderAlbumEntity>)
+
+    @Query("DELETE FROM folder_album_map WHERE bucketName = :bucketName")
+    suspend fun deleteByBucket(bucketName: String)
+
     @Query("DELETE FROM folder_album_map")
     suspend fun clearAll()
 }

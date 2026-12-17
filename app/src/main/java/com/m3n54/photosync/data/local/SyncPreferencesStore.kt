@@ -19,7 +19,7 @@ data class SyncSettings(
     }
 }
 
-class SyncPreferencesStore(context: Context) {
+class SyncPreferencesStore internal constructor(context: Context) {
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -53,26 +53,24 @@ class SyncPreferencesStore(context: Context) {
         }
     }
 
-    fun setMonitoredFolders(folders: Set<String>) {
-        update { copy(monitoredFolders = folders.toSet()) }
-    }
-
     fun setIntervalHours(hours: Long) {
         val validHours = hours.coerceIn(1L, 24L)
         update { copy(intervalHours = validHours) }
     }
 
     private inline fun update(transform: SyncSettings.() -> SyncSettings) {
-        val next = _settings.value.transform()
-        prefs.edit()
-            .putBoolean(KEY_AUTO_BACKUP, next.autoBackupEnabled)
-            .putBoolean(KEY_WIFI_ONLY, next.wifiOnly)
-            .putBoolean(KEY_REQUIRE_CHARGING, next.requireCharging)
-            .putBoolean(KEY_MONITOR_ALL_FOLDERS, next.monitorAllFolders)
-            .putStringSet(KEY_MONITORED_FOLDERS, next.monitoredFolders.toSet())
-            .putLong(KEY_INTERVAL_HOURS, next.intervalHours)
-            .apply()
-        _settings.value = next
+        synchronized(this) {
+            val next = _settings.value.transform()
+            prefs.edit()
+                .putBoolean(KEY_AUTO_BACKUP, next.autoBackupEnabled)
+                .putBoolean(KEY_WIFI_ONLY, next.wifiOnly)
+                .putBoolean(KEY_REQUIRE_CHARGING, next.requireCharging)
+                .putBoolean(KEY_MONITOR_ALL_FOLDERS, next.monitorAllFolders)
+                .putStringSet(KEY_MONITORED_FOLDERS, next.monitoredFolders.toSet())
+                .putLong(KEY_INTERVAL_HOURS, next.intervalHours)
+                .apply()
+            _settings.value = next
+        }
     }
 
     private fun readFromPrefs(): SyncSettings {

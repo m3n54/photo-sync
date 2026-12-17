@@ -6,6 +6,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverter
 import androidx.room.TypeConverters
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 class SyncConverters {
     @TypeConverter
@@ -17,8 +19,8 @@ class SyncConverters {
 
 @Database(
     entities = [SyncedItemEntity::class, FolderAlbumEntity::class],
-    version = 1,
-    exportSchema = false
+    version = 2,
+    exportSchema = true
 )
 @TypeConverters(SyncConverters::class)
 abstract class SyncDatabase : RoomDatabase() {
@@ -26,6 +28,14 @@ abstract class SyncDatabase : RoomDatabase() {
     abstract fun folderAlbumDao(): FolderAlbumDao
 
     companion object {
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `synced_items` ADD COLUMN `contentSha256` TEXT")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_synced_items_status` ON `synced_items` (`status`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_synced_items_fingerprint` ON `synced_items` (`fingerprint`)")
+            }
+        }
+
         @Volatile
         private var INSTANCE: SyncDatabase? = null
 
@@ -35,7 +45,10 @@ abstract class SyncDatabase : RoomDatabase() {
                     context.applicationContext,
                     SyncDatabase::class.java,
                     "photo_sync.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

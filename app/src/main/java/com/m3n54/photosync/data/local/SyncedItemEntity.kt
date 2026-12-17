@@ -1,9 +1,16 @@
 package com.m3n54.photosync.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "synced_items")
+@Entity(
+    tableName = "synced_items",
+    indices = [
+        Index(value = ["status"]),
+        Index(value = ["fingerprint"])
+    ]
+)
 data class SyncedItemEntity(
     @PrimaryKey val mediaStoreId: Long,
     val fingerprint: String,
@@ -14,5 +21,6 @@ data class SyncedItemEntity(
     val googleMediaItemId: String?,
     val googleAlbumId: String?,
     val errorMessage: String?,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val contentSha256: String? = null
 )

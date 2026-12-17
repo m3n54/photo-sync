@@ -51,4 +51,17 @@ class SyncPreferencesStoreTest {
         store.toggleMonitoredFolder("Camera")
         assertEquals(setOf("WhatsApp Images"), store.currentSettings().monitoredFolders)
     }
+
+    @Test
+    fun concurrentUpdatesDoNotLoseChanges() {
+        val threads = (1..20).map { idx ->
+            Thread {
+                store.toggleMonitoredFolder("Folder_$idx")
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+
+        assertEquals(20, store.currentSettings().monitoredFolders.size)
+    }
 }
