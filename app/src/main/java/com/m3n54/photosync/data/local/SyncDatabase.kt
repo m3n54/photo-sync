@@ -62,8 +62,8 @@ abstract class SyncDatabase : RoomDatabase() {
                         .addMigrations(MIGRATION_1_2)
                         .build()
                         .also {
-                            INSTANCE = it
                             INSTANCE_APP = app
+                            INSTANCE = it
                         }
                 }
             }

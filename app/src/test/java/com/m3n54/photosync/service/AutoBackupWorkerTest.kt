@@ -2,12 +2,14 @@ package com.m3n54.photosync.service
 
 import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
 import android.provider.MediaStore
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.ListenableWorker
 import androidx.work.WorkerFactory
 import androidx.work.WorkerParameters
 import androidx.work.testing.TestListenableWorkerBuilder
+import com.m3n54.photosync.PhotoSyncApp
 import com.m3n54.photosync.auth.EncryptedAuthStore
 import com.m3n54.photosync.auth.GoogleAuthManager
 import com.m3n54.photosync.data.local.SyncDatabase
@@ -217,5 +219,40 @@ class AutoBackupWorkerTest {
         assertEquals(ListenableWorker.Result.success(), nonEmptyWorker.doWork())
         assertFalse(BackupProgressBus.isSyncActive())
         authManager.dispose()
+    }
+
+    @Test
+    fun photoSyncAppWorkerFactoryCreatesAutoBackupWorkerAndDisablesDefaultWorkManagerInitializer() {
+        val photoSyncApp = app as PhotoSyncApp
+        var directCreated: ListenableWorker? = null
+        val built = TestListenableWorkerBuilder<AutoBackupWorker>(app)
+            .setWorkerFactory(object : WorkerFactory() {
+                override fun createWorker(
+                    appContext: android.content.Context,
+                    workerClassName: String,
+                    workerParameters: WorkerParameters
+                ): ListenableWorker? {
+                    return photoSyncApp.workManagerConfiguration.workerFactory
+                        .createWorker(appContext, AutoBackupWorker::class.java.name, workerParameters)
+                        .also { directCreated = it }
+                }
+            })
+            .build()
+
+        assertTrue(directCreated is AutoBackupWorker)
+        assertEquals(AutoBackupWorker::class.java, built.javaClass)
+
+        @Suppress("DEPRECATION")
+        val providers = app.packageManager.getPackageInfo(
+            app.packageName,
+            PackageManager.GET_PROVIDERS or PackageManager.GET_META_DATA
+        ).providers.orEmpty()
+        val startupProvider = providers.firstOrNull {
+            it.name == "androidx.startup.InitializationProvider"
+        }
+        assertFalse(
+            "androidx.work.WorkManagerInitializer must be removed via tools:node=\"remove\"",
+            startupProvider?.metaData?.containsKey("androidx.work.WorkManagerInitializer") == true
+        )
     }
 }
