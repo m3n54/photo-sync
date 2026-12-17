@@ -13,6 +13,9 @@
 -keepclassmembers class com.m3n54.photosync.data.remote.** {
     *** Companion;
 }
+-keepclasseswithmembers class com.m3n54.photosync.data.remote.**$Companion {
+    kotlinx.serialization.KSerializer serializer(...);
+}
 -keep class com.m3n54.photosync.GalleryRoute { *; }
 -keep class com.m3n54.photosync.ViewerRoute** { *; }
 -keep class com.m3n54.photosync.SettingsRoute { *; }
@@ -29,7 +32,6 @@
 
 # AppAuth-Android
 -keep class net.openid.appauth.** { *; }
--dontwarn net.openid.appauth.**
 
 # AndroidX Security Crypto / Google Tink
 -keepclassmembers class * extends com.google.crypto.tink.shaded.protobuf.GeneratedMessageLite {
@@ -38,13 +40,9 @@
 -dontwarn com.google.errorprone.annotations.**
 -dontwarn javax.annotation.**
 
-# OkHttp / Okio
--dontwarn okhttp3.**
--dontwarn okio.**
+# OkHttp / Okio optional TLS providers
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
 
-# Media3 ExoPlayer
--keep class androidx.media3.** { *; }
--dontwarn androidx.media3.**
+# Media3 ExoPlayer uses AAR consumer ProGuard rules for shrinking

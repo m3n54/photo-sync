@@ -13,7 +13,7 @@ Aplikasi galeri & backup Android mandiri (Kotlin + Jetpack Compose) untuk perang
 - **Resumable Chunked Upload & Album Otomatis**
   - Mengunggah media secara streaming dalam chunk 8 MB (`X-Goog-Upload-Command: upload` / `query` / `finalize`) menggunakan `ContentUriRequestBody` ke `https://photoslibrary.googleapis.com/v1/uploads`.
   - Mengelompokkan item per folder menjadi album Google Photos (`AlbumResolver`) dan mengirim `mediaItems:batchCreate` secara inkremental maksimal **50 item per request**.
-  - Menghindari duplikasi upload menggunakan `DuplicateChecker` (deteksi edit in-place lewat `fingerprint` + hash konten `SHA-256`).
+  - Menghindari upload ulang menggunakan `DuplicateChecker` (mencocokkan `mediaStoreId` + `fingerprint`, sedangkan `SHA-256` dicatat saat upload dan diverifikasi ulang sebelum penghapusan *Free Up Space*).
 - **Auto-Backup Terjadwal (WorkManager, Opsi B) & Monitored Folders**
   - Pengaturan auto-backup berkala (6/12/24 jam) dengan opsi **Hanya via Wi-Fi**, **Hanya saat mengisi daya**, dan pemilih **Folder yang Dipantau**.
 - **Free Up Space Aman**
