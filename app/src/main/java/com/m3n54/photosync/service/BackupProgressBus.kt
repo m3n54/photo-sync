@@ -4,26 +4,64 @@ import com.m3n54.photosync.domain.SyncProgress
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 object BackupProgressBus {
+    private val lock = Any()
     private val _progress = MutableStateFlow(SyncProgress())
     val progress: StateFlow<SyncProgress> = _progress.asStateFlow()
 
     private val active = AtomicBoolean(false)
+    private val activeFlow = MutableStateFlow(false)
+    private val generation = AtomicLong(0L)
 
-    fun tryAcquire(): Boolean = active.compareAndSet(false, true)
+    fun currentGeneration(): Long = generation.get()
+
+    fun tryAcquire(): Boolean = synchronized(lock) {
+        val acquired = active.compareAndSet(false, true)
+        if (acquired) {
+            activeFlow.value = true
+        }
+        acquired
+    }
 
     fun release() {
-        _progress.update { current ->
-            if (current.isRunning) current.copy(isRunning = false, currentFileName = "")
-            else current
+        synchronized(lock) {
+            _progress.update { current ->
+                if (current.isRunning) current.copy(isRunning = false, currentFileName = "")
+                else current
+            }
+            active.set(false)
+            activeFlow.value = false
         }
-        active.set(false)
+    }
+
+    fun releaseIfGeneration(expectedGeneration: Long) {
+        synchronized(lock) {
+            if (generation.get() == expectedGeneration) {
+                _progress.update { current ->
+                    if (current.isRunning) current.copy(isRunning = false, currentFileName = "")
+                    else current
+                }
+                active.set(false)
+                activeFlow.value = false
+            }
+        }
     }
 
     fun isSyncActive(): Boolean = active.get()
+
+    suspend fun awaitIdle(timeoutMs: Long = 2_000L): Boolean {
+        if (!isSyncActive()) return true
+        return withTimeoutOrNull(timeoutMs) {
+            activeFlow.first { !it }
+            true
+        } ?: false
+    }
 
     fun update(value: SyncProgress) {
         _progress.value = value
@@ -36,7 +74,11 @@ object BackupProgressBus {
     }
 
     fun resetAll() {
-        active.set(false)
-        _progress.value = SyncProgress()
+        synchronized(lock) {
+            generation.incrementAndGet()
+            active.set(false)
+            activeFlow.value = false
+            _progress.value = SyncProgress()
+        }
     }
 }

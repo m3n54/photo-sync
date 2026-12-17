@@ -39,6 +39,7 @@ class SyncEngine(
     ) {
         if (items.isEmpty()) return
 
+        val startEpoch = tokenProvider.currentEpoch()
         var completed = 0
         var failed = 0
         var processedIndex = 0
@@ -48,6 +49,7 @@ class SyncEngine(
         try {
             val groupedByBucket = items.groupBy { it.bucketName }
             for ((bucketName, bucketItems) in groupedByBucket) {
+                if (!isEpochValid(startEpoch)) break
                 var albumId: String? = null
                 try {
                     albumId = retryPolicy.execute {
@@ -61,6 +63,7 @@ class SyncEngine(
                     authRequired = true
                     throw authEx
                 } catch (err: Exception) {
+                    if (!isEpochValid(startEpoch)) break
                     val entities = bucketItems.map { item ->
                         processedIndex++
                         failed++
@@ -71,6 +74,7 @@ class SyncEngine(
                 }
 
                 for (chunk in bucketItems.chunked(MAX_BATCH_SIZE)) {
+                    if (!isEpochValid(startEpoch)) break
                     val uploadedChunk = mutableListOf<UploadedEntry>()
                     val uploadingEntities = chunk.map { item ->
                         inFlightItems[item.mediaStoreId] = item
@@ -81,20 +85,23 @@ class SyncEngine(
                     val failedUploadEntities = mutableListOf<SyncedItemEntity>()
                     try {
                         for (item in chunk) {
+                            if (!isEpochValid(startEpoch)) break
                             processedIndex++
                             var lastEmitMs = 0L
-                            onProgress(
-                                SyncProgress(
-                                    isRunning = true,
-                                    currentIndex = processedIndex,
-                                    totalCount = items.size,
-                                    currentFileName = item.displayName,
-                                    currentBytesUploaded = 0L,
-                                    currentBytesTotal = item.sizeBytes,
-                                    completedCount = completed,
-                                    failedCount = failed
+                            if (isEpochValid(startEpoch)) {
+                                onProgress(
+                                    SyncProgress(
+                                        isRunning = true,
+                                        currentIndex = processedIndex,
+                                        totalCount = items.size,
+                                        currentFileName = item.displayName,
+                                        currentBytesUploaded = 0L,
+                                        currentBytesTotal = item.sizeBytes,
+                                        completedCount = completed,
+                                        failedCount = failed
+                                    )
                                 )
-                            )
+                            }
                             try {
                                 var uploadResult: UploadResult? = null
                                 retryPolicy.execute {
@@ -107,7 +114,9 @@ class SyncEngine(
                                             sizeBytes = item.sizeBytes
                                         ) { uploadedBytes, totalBytes ->
                                             val now = System.currentTimeMillis()
-                                            if (now - lastEmitMs >= PROGRESS_THROTTLE_MS || uploadedBytes >= totalBytes) {
+                                            if ((now - lastEmitMs >= PROGRESS_THROTTLE_MS || uploadedBytes >= totalBytes) &&
+                                                isEpochValid(startEpoch)
+                                            ) {
                                                 lastEmitMs = now
                                                 onProgress(
                                                     SyncProgress(
@@ -142,12 +151,13 @@ class SyncEngine(
                         }
                     } finally {
                         withContext(NonCancellable) {
-                            if (failedUploadEntities.isNotEmpty()) {
+                            if (failedUploadEntities.isNotEmpty() && isEpochValid(startEpoch)) {
                                 syncItemDao.upsertAll(failedUploadEntities)
                             }
                         }
                     }
 
+                    if (!isEpochValid(startEpoch)) break
                     if (uploadedChunk.isEmpty()) continue
 
                     try {
@@ -168,6 +178,8 @@ class SyncEngine(
                                 throw httpEx
                             }
                         }
+
+                        if (!isEpochValid(startEpoch)) break
 
                         val outcomeByToken = outcomes.mapNotNull { outcome ->
                             outcome.uploadToken?.let { it to outcome }
@@ -199,6 +211,7 @@ class SyncEngine(
                                 )
                             }
                         }
+                        if (!isEpochValid(startEpoch)) break
                         syncItemDao.upsertAll(committedEntities)
                     } catch (ce: CancellationException) {
                         throw ce
@@ -206,6 +219,7 @@ class SyncEngine(
                         authRequired = true
                         throw authEx
                     } catch (err: Exception) {
+                        if (!isEpochValid(startEpoch)) break
                         val failedEntities = uploadedChunk.map { entry ->
                             failed++
                             inFlightItems.remove(entry.item.mediaStoreId)
@@ -221,34 +235,41 @@ class SyncEngine(
                         syncItemDao.upsertAll(failedEntities)
                     }
                 }
+                if (!isEpochValid(startEpoch)) break
             }
         } catch (_: AuthExpiredException) {
             authRequired = true
         } finally {
             withContext(NonCancellable) {
-                if (inFlightItems.isNotEmpty()) {
-                    val reverted = inFlightItems.values.map { item ->
-                        entity(item, SyncStatus.PENDING, null, null, null, null)
+                if (isEpochValid(startEpoch)) {
+                    if (inFlightItems.isNotEmpty()) {
+                        val reverted = inFlightItems.values.map { item ->
+                            entity(item, SyncStatus.PENDING, null, null, null, null)
+                        }
+                        syncItemDao.upsertAll(reverted)
+                        inFlightItems.clear()
                     }
-                    syncItemDao.upsertAll(reverted)
+                    onProgress(
+                        SyncProgress(
+                            isRunning = false,
+                            currentIndex = completed + failed,
+                            totalCount = items.size,
+                            currentFileName = "",
+                            currentBytesUploaded = 0L,
+                            currentBytesTotal = 0L,
+                            completedCount = completed,
+                            failedCount = failed,
+                            authRequired = authRequired
+                        )
+                    )
+                } else {
                     inFlightItems.clear()
                 }
-                onProgress(
-                    SyncProgress(
-                        isRunning = false,
-                        currentIndex = completed + failed,
-                        totalCount = items.size,
-                        currentFileName = "",
-                        currentBytesUploaded = 0L,
-                        currentBytesTotal = 0L,
-                        completedCount = completed,
-                        failedCount = failed,
-                        authRequired = authRequired
-                    )
-                )
             }
         }
     }
+
+    private fun isEpochValid(startEpoch: Long): Boolean = tokenProvider.currentEpoch() == startEpoch
 
     private suspend fun batchCreateWithRetry(
         albumId: String,

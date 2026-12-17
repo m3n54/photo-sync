@@ -38,6 +38,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 data class AuthHandleOutcome(
@@ -155,14 +156,14 @@ class GoogleAuthManager(
             val previousSub = withContext(ioDispatcher) { authStore.loadAccountSub() }
             val accountChanged = previousSub != null && claims.sub != null && previousSub != claims.sub
 
-            withContext(ioDispatcher) {
+            withContext(NonCancellable + ioDispatcher) {
                 authEpoch.incrementAndGet()
                 cachedState = state
                 authStore.saveAuthState(state)
                 authStore.saveUserEmail(claims.email)
                 authStore.saveAccountSub(claims.sub)
+                refreshSession()
             }
-            refreshSession()
             Result.success(AuthHandleOutcome(email = claims.email, accountChanged = accountChanged))
         } catch (ce: CancellationException) {
             throw ce
@@ -170,6 +171,8 @@ class GoogleAuthManager(
             Result.failure(t)
         }
     }
+
+    override fun currentEpoch(): Long = authEpoch.get()
 
     override suspend fun <T> withFreshAccessToken(block: suspend (String) -> T): T {
         val token = obtainAccessToken(forceRefresh = false)
@@ -302,25 +305,33 @@ class GoogleAuthManager(
 
     fun currentEmail(): String? = authStore.loadUserEmail()
 
-    suspend fun revokeAndSignOut() {
+    suspend fun clearLocalAuthForSignOut(): String? = withContext(NonCancellable + ioDispatcher) {
         authEpoch.incrementAndGet()
-        val tokenToRevoke = withContext(NonCancellable + ioDispatcher) {
-            val state = loadOrCacheState()
-            val token = state?.refreshToken ?: state?.accessToken
-            authStore.clearAuth()
-            cachedState = null
-            refreshSession()
-            token
-        }
-        if (!tokenToRevoke.isNullOrBlank()) {
-            withContext(ioDispatcher) {
-                runCatching {
-                    val body = FormBody.Builder().add("token", tokenToRevoke).build()
-                    val req = Request.Builder().url(revokeEndpoint).post(body).build()
-                    httpClient.newCall(req).execute().close()
-                }
+        val state = loadOrCacheState()
+        val token = state?.refreshToken ?: state?.accessToken
+        authStore.clearAuth()
+        cachedState = null
+        refreshSession()
+        token
+    }
+
+    suspend fun revokeTokenBestEffort(token: String?) {
+        if (token.isNullOrBlank()) return
+        withContext(ioDispatcher) {
+            runCatching {
+                val revokeClient = httpClient.newBuilder()
+                    .callTimeout(REVOKE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                    .build()
+                val body = FormBody.Builder().add("token", token).build()
+                val req = Request.Builder().url(revokeEndpoint).post(body).build()
+                revokeClient.newCall(req).execute().close()
             }
         }
+    }
+
+    suspend fun revokeAndSignOut() {
+        val tokenToRevoke = clearLocalAuthForSignOut()
+        revokeTokenBestEffort(tokenToRevoke)
     }
 
     fun dispose() {
@@ -349,6 +360,7 @@ class GoogleAuthManager(
     }
 
     companion object {
+        private const val REVOKE_TIMEOUT_SECONDS = 5L
         val SCOPES = listOf(
             "https://www.googleapis.com/auth/photoslibrary.appendonly",
             "https://www.googleapis.com/auth/photoslibrary.readonly.appcreateddata",

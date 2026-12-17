@@ -19,6 +19,7 @@ import com.m3n54.photosync.service.BackupForegroundService
 import com.m3n54.photosync.service.BackupProgressBus
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -90,48 +91,64 @@ class SettingsViewModel(
         }
     }
 
+    fun refreshSession() {
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                authManager.refreshSession()
+            }
+        }
+    }
+
     suspend fun createAuthIntent(): Result<Intent> = withContext(ioDispatcher) {
         runCatching { authManager.createAuthIntent() }
     }
 
     fun handleAuthResponse(intent: Intent) {
         viewModelScope.launch {
-            authManager.handleAuthResponse(intent)
-                .onSuccess { outcome ->
-                    if (outcome.accountChanged) {
-                        BackupForegroundService.stopBackup(appContext)
-                        AutoBackupScheduler.cancelAll(appContext)
-                        withContext(ioDispatcher) {
-                            syncItemDao.clearAll()
-                            folderAlbumDao.clearAll()
+            withContext(NonCancellable) {
+                authManager.handleAuthResponse(intent)
+                    .onSuccess { outcome ->
+                        if (outcome.accountChanged) {
+                            withContext(ioDispatcher) {
+                                BackupForegroundService.stopBackup(appContext)
+                                AutoBackupScheduler.cancelAll(appContext)
+                                progressBus.awaitIdle(SYNC_STOP_WAIT_MS)
+                                syncItemDao.clearAll()
+                                folderAlbumDao.clearAll()
+                                progressBus.resetAll()
+                            }
+                        } else {
+                            progressBus.clearSummary()
+                        }
+                        _uiState.update {
+                            val suffix = if (outcome.accountChanged) " (riwayat akun lama dibersihkan)" else ""
+                            it.copy(statusMessage = "Login berhasil: ${outcome.email ?: "Terhubung"}$suffix")
                         }
                     }
-                    progressBus.clearSummary()
-                    _uiState.update {
-                        val suffix = if (outcome.accountChanged) " (riwayat akun lama dibersihkan)" else ""
-                        it.copy(statusMessage = "Login berhasil: ${outcome.email ?: "Terhubung"}$suffix")
+                    .onFailure { err ->
+                        val safeMsg = err.message?.take(120) ?: "Otentikasi gagal"
+                        _uiState.update { it.copy(statusMessage = "Login gagal: $safeMsg") }
                     }
-                }
-                .onFailure { err ->
-                    val safeMsg = err.message?.take(120) ?: "Otentikasi gagal"
-                    _uiState.update { it.copy(statusMessage = "Login gagal: $safeMsg") }
-                }
+            }
         }
     }
 
     fun signOut() {
         viewModelScope.launch {
-            BackupForegroundService.stopBackup(appContext)
-            AutoBackupScheduler.cancelAll(appContext)
-            authManager.revokeAndSignOut()
-            withContext(ioDispatcher) {
+            val tokenToRevoke = withContext(NonCancellable + ioDispatcher) {
+                val token = authManager.clearLocalAuthForSignOut()
+                BackupForegroundService.stopBackup(appContext)
+                AutoBackupScheduler.cancelAll(appContext)
+                progressBus.awaitIdle(SYNC_STOP_WAIT_MS)
                 syncItemDao.clearAll()
                 folderAlbumDao.clearAll()
+                progressBus.resetAll()
+                token
             }
-            progressBus.resetAll()
             _uiState.update {
                 it.copy(statusMessage = "Akun terputus dan riwayat sync lokal dibersihkan.")
             }
+            authManager.revokeTokenBestEffort(tokenToRevoke)
         }
     }
 
@@ -196,5 +213,9 @@ class SettingsViewModel(
             }
             _uiState.update { it.copy(statusMessage = "Riwayat sync dan peta album direset.") }
         }
+    }
+
+    private companion object {
+        const val SYNC_STOP_WAIT_MS = 2_000L
     }
 }

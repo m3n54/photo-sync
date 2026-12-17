@@ -7,7 +7,8 @@ import kotlinx.coroutines.sync.withLock
 
 class AlbumResolver(
     private val folderAlbumDao: FolderAlbumDao,
-    private val apiClient: PhotosRemoteGateway
+    private val apiClient: PhotosRemoteGateway,
+    private val canPersist: () -> Boolean = { true }
 ) {
     private val mutex = Mutex()
     private val remoteTitleToIdCache = mutableMapOf<String, String>()
@@ -35,6 +36,9 @@ class AlbumResolver(
             created.id
         }
 
+        if (!canPersist()) {
+            throw AuthExpiredException("Sesi akun berubah.")
+        }
         folderAlbumDao.upsert(
             FolderAlbumEntity(
                 bucketName = bucketName,

@@ -10,6 +10,7 @@ data class AuthSession(
 )
 
 interface AuthTokenProvider {
+    fun currentEpoch(): Long = 0L
     suspend fun <T> withFreshAccessToken(block: suspend (String) -> T): T
 }
 

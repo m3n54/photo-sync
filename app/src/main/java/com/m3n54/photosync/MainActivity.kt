@@ -176,6 +176,7 @@ class MainActivity : ComponentActivity() {
                     if (granted) {
                         galleryVm.refreshGallery()
                     }
+                    settingsVm.refreshSession()
                 }
 
                 LaunchedEffect(hasMediaPermission) {

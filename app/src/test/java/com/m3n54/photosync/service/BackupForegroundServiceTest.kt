@@ -155,4 +155,105 @@ class BackupForegroundServiceTest {
         testScheduler.advanceUntilIdle()
         assertFalse(BackupProgressBus.isSyncActive())
     }
+
+    @Test
+    fun onTimeoutAfterSecondIntentUsesLatestStartIdAndIgnoresStaleStartId() = runTest {
+        val service = Robolectric.buildService(BackupForegroundService::class.java).create().get()
+        val shadowService = Shadows.shadowOf(service)
+        val cleanupGate = CompletableDeferred<Unit>()
+
+        service.dispatcher = StandardTestDispatcher(testScheduler)
+        service.syncExecutor = { _, onBeforeCoordinator ->
+            onBeforeCoordinator()
+            try {
+                CompletableDeferred<Unit>().await()
+            } finally {
+                withContext(NonCancellable) {
+                    cleanupGate.await()
+                    BackupProgressBus.release()
+                }
+            }
+            true
+        }
+
+        val firstIntent = Intent(app, BackupForegroundService::class.java)
+            .putExtra("extra_media_ids", longArrayOf(101L))
+        service.onStartCommand(firstIntent, 0, 1)
+        testScheduler.runCurrent()
+
+        val secondIntent = Intent(app, BackupForegroundService::class.java)
+            .putExtra("extra_media_ids", longArrayOf(202L))
+        service.onStartCommand(secondIntent, 0, 2)
+        testScheduler.runCurrent()
+
+        service.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        testScheduler.runCurrent()
+
+        assertTrue(shadowService.isStoppedBySelf)
+        assertEquals(2, shadowService.stopSelfId)
+
+        cleanupGate.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        assertFalse(BackupProgressBus.isSyncActive())
+    }
+
+    @Test
+    fun secondOnStartCommandAfterOnTimeoutIsNotStoppedByOldJobFinally() = runTest {
+        val service = Robolectric.buildService(BackupForegroundService::class.java).create().get()
+        val shadowService = Shadows.shadowOf(service)
+        val firstCleanupGate = CompletableDeferred<Unit>()
+        val secondFinishGate = CompletableDeferred<Unit>()
+        var runCount = 0
+
+        service.dispatcher = StandardTestDispatcher(testScheduler)
+        service.syncExecutor = { _, onBeforeCoordinator ->
+            val currentRun = ++runCount
+            onBeforeCoordinator()
+            if (currentRun == 1) {
+                try {
+                    CompletableDeferred<Unit>().await()
+                } finally {
+                    withContext(NonCancellable) {
+                        firstCleanupGate.await()
+                        BackupProgressBus.release()
+                    }
+                }
+            } else {
+                try {
+                    secondFinishGate.await()
+                } finally {
+                    withContext(NonCancellable) {
+                        BackupProgressBus.release()
+                    }
+                }
+            }
+            true
+        }
+
+        val firstIntent = Intent(app, BackupForegroundService::class.java)
+            .putExtra("extra_media_ids", longArrayOf(101L))
+        service.onStartCommand(firstIntent, 0, 1)
+        testScheduler.runCurrent()
+
+        service.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        testScheduler.runCurrent()
+        assertEquals(1, shadowService.stopSelfId)
+
+        // Release bus so second intent can acquire it while first job's finally hasn't finished yet.
+        firstCleanupGate.complete(Unit)
+        testScheduler.runCurrent()
+
+        val secondIntent = Intent(app, BackupForegroundService::class.java)
+            .putExtra("extra_media_ids", longArrayOf(202L))
+        service.onStartCommand(secondIntent, 0, 2)
+        testScheduler.runCurrent()
+
+        assertEquals(2, runCount)
+        assertTrue(BackupProgressBus.isSyncActive())
+
+        secondFinishGate.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        assertFalse(BackupProgressBus.isSyncActive())
+        assertEquals(2, shadowService.stopSelfId)
+    }
 }

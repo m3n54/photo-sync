@@ -36,8 +36,14 @@ class SyncRunCoordinator(
         queue: List<LocalMediaItem>,
         onProgressUpdate: (SyncProgress) -> Unit = {}
     ): SyncProgress {
+        val startEpoch = tokenProvider.currentEpoch()
+        val busGeneration = BackupProgressBus.currentGeneration()
         var lastProgress = SyncProgress()
-        val resolver = AlbumResolver(folderAlbumDao, apiClient)
+        val resolver = AlbumResolver(
+            folderAlbumDao = folderAlbumDao,
+            apiClient = apiClient,
+            canPersist = { tokenProvider.currentEpoch() == startEpoch }
+        )
         val engine = SyncEngine(
             tokenProvider = tokenProvider,
             syncItemDao = syncItemDao,
@@ -47,18 +53,22 @@ class SyncRunCoordinator(
         try {
             if (queue.isNotEmpty()) {
                 engine.syncItems(queue) { progress ->
-                    lastProgress = progress
-                    BackupProgressBus.update(progress)
-                    BackupNotificationHelper.notifyProgressIfPermitted(appContext, progress)
-                    onProgressUpdate(progress)
+                    if (tokenProvider.currentEpoch() == startEpoch) {
+                        lastProgress = progress
+                        BackupProgressBus.update(progress)
+                        BackupNotificationHelper.notifyProgressIfPermitted(appContext, progress)
+                        onProgressUpdate(progress)
+                    }
                 }
             }
         } finally {
             withContext(NonCancellable) {
                 try {
-                    runCatching { recoverStaleUploadingRows() }
+                    if (tokenProvider.currentEpoch() == startEpoch) {
+                        runCatching { recoverStaleUploadingRows() }
+                    }
                 } finally {
-                    BackupProgressBus.release()
+                    BackupProgressBus.releaseIfGeneration(busGeneration)
                 }
             }
         }

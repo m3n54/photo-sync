@@ -33,6 +33,7 @@ import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -250,6 +251,7 @@ class AutoBackupWorkerTest {
         val startupProvider = providers.firstOrNull {
             it.name == "androidx.startup.InitializationProvider"
         }
+        assertNotNull("InitializationProvider must be present in merged manifest", startupProvider)
         assertFalse(
             "androidx.work.WorkManagerInitializer must be removed via tools:node=\"remove\"",
             startupProvider?.metaData?.containsKey("androidx.work.WorkManagerInitializer") == true

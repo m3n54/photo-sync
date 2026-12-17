@@ -280,4 +280,52 @@ class SyncEngineTest {
         assertEquals(listOf(1L), failed.map { it.mediaStoreId })
         assertEquals(listOf(2L), pending.map { it.mediaStoreId })
     }
+
+    @Test
+    fun epochChangeAfterBatchCreateBeforeCommitDoesNotPersistSyncedRowsOrEmitCompletion() = runTest {
+        var epoch = 1L
+        val epochTokens = object : AuthTokenProvider {
+            override fun currentEpoch(): Long = epoch
+            override suspend fun <T> withFreshAccessToken(block: suspend (String) -> T): T = block("tok")
+        }
+
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ) = UploadResult("tok-$fileName", "sha-$fileName")
+
+            override suspend fun listAppAlbums(accessToken: String) = listOf(RemoteAlbumInfo("alb", "Camera"))
+            override suspend fun createAlbum(accessToken: String, title: String) = RemoteAlbumInfo("alb", title)
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> {
+                // Simulate sign-out / account-switch DB wipe happening while batchCreate was in flight.
+                db.syncItemDao().clearAll()
+                db.folderAlbumDao().clearAll()
+                epoch = 2L
+                return items.map { BatchCreateOutcome(it.uploadToken, true, "m-${it.uploadToken}", null) }
+            }
+        }
+
+        val engine = SyncEngine(
+            tokenProvider = epochTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L)
+        )
+
+        val progressUpdates = mutableListOf<SyncProgress>()
+        engine.syncItems(items(2)) { progressUpdates.add(it) }
+
+        assertEquals(0, db.syncItemDao().getAll().size)
+        assertFalse(progressUpdates.any { !it.isRunning })
+    }
 }

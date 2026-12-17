@@ -1,6 +1,18 @@
 package com.m3n54.photosync.ui.settings
 
 import android.app.Application
+import android.content.ComponentName
+import android.content.IntentFilter
+import android.content.pm.ActivityInfo
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.content.pm.ResolveInfo
+import android.content.pm.ServiceInfo
+import android.content.pm.Signature
+import android.net.Uri
+import android.util.Base64
+import androidx.browser.customtabs.CustomTabsService
+import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
@@ -14,22 +26,38 @@ import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedItemEntity
 import com.m3n54.photosync.data.media.MediaCacheRepository
 import com.m3n54.photosync.data.media.MediaStoreRepository
+import com.m3n54.photosync.domain.SyncProgress
 import com.m3n54.photosync.service.BackupProgressBus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import net.openid.appauth.AuthState
+import net.openid.appauth.AuthorizationException
+import net.openid.appauth.AuthorizationRequest
+import net.openid.appauth.AuthorizationResponse
+import net.openid.appauth.AuthorizationServiceConfiguration
+import net.openid.appauth.ResponseTypeValues
+import net.openid.appauth.TokenRequest
+import net.openid.appauth.TokenResponse
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import java.io.IOException
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -108,6 +136,228 @@ class SettingsViewModelTest {
         assertFalse(vm.uiState.value.isSignedIn)
         assertEquals(0, db.syncItemDao().getAll().size)
         assertEquals(null, db.folderAlbumDao().getByBucket("Camera"))
+        auth.dispose()
+    }
+
+    @Test
+    fun signOutWipesDbAndProgressBeforeRevokeEvenWhenRevokeFailsAndScopeIsCancelled() = runTest {
+        db.syncItemDao().upsert(
+            SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L)
+        )
+        db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "a1", "Camera", 1L))
+        BackupProgressBus.update(SyncProgress(isRunning = false, completedCount = 3, totalCount = 3))
+
+        val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+        val serviceConfig = AuthorizationServiceConfiguration(
+            Uri.parse("https://accounts.google.com/o/oauth2/v2/auth"),
+            Uri.parse("https://oauth2.googleapis.com/token")
+        )
+        val authReq = AuthorizationRequest.Builder(
+            serviceConfig,
+            "123-abc.apps.googleusercontent.com",
+            ResponseTypeValues.CODE,
+            Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect")
+        ).build()
+        val authResp = AuthorizationResponse.Builder(authReq).setAuthorizationCode("c").build()
+        val state = AuthState(authResp, null as AuthorizationException?)
+        val tokenResp = TokenResponse.Builder(
+            TokenRequest.Builder(serviceConfig, "123-abc.apps.googleusercontent.com")
+                .setGrantType("authorization_code")
+                .setAuthorizationCode("c")
+                .setRedirectUri(Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect"))
+                .build()
+        )
+            .setAccessToken("at-secret")
+            .setRefreshToken("rt-secret")
+            .setAccessTokenExpirationTime(System.currentTimeMillis() + 60_000L)
+            .build()
+        state.update(tokenResp, null)
+        store.saveAuthState(state)
+        store.saveUserEmail("old@example.com")
+        store.saveAccountSub("sub-old")
+
+        var dbCountAtRevokeCall = -1
+        var albumAtRevokeCall: FolderAlbumEntity? = FolderAlbumEntity("stub", "stub", "stub", 0L)
+        var progressAtRevokeCall: SyncProgress? = null
+        lateinit var vmRef: SettingsViewModel
+
+        val failingClient = OkHttpClient.Builder()
+            .addInterceptor {
+                runBlocking {
+                    dbCountAtRevokeCall = db.syncItemDao().getAll().size
+                    albumAtRevokeCall = db.folderAlbumDao().getByBucket("Camera")
+                }
+                progressAtRevokeCall = BackupProgressBus.progress.value
+                vmRef.viewModelScope.cancel()
+                throw IOException("offline during revoke")
+            }
+            .build()
+
+        val auth = GoogleAuthManager(app, store, failingClient, ioDispatcher = dispatcher)
+        val vm = SettingsViewModel(
+            appContext = app,
+            authManager = auth,
+            authStore = store,
+            syncItemDao = db.syncItemDao(),
+            folderAlbumDao = db.folderAlbumDao(),
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+            progressBus = BackupProgressBus,
+            ioDispatcher = dispatcher
+        )
+        vmRef = vm
+        assertTrue(vm.uiState.value.isSignedIn)
+
+        vm.signOut()
+
+        assertEquals(0, dbCountAtRevokeCall)
+        assertNull(albumAtRevokeCall)
+        assertEquals(SyncProgress(), progressAtRevokeCall)
+        assertFalse(vm.uiState.value.isSignedIn)
+        assertEquals(0, db.syncItemDao().getAll().size)
+        assertNull(db.folderAlbumDao().getByBucket("Camera"))
+        assertEquals(SyncProgress(), BackupProgressBus.progress.value)
+        auth.dispose()
+    }
+
+    @Test
+    fun handleAuthResponseWithAccountChangedWipesDbAndProgress() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val payloadJson = """{"sub":"sub-new","email":"new@example.com"}"""
+            val payloadB64 = Base64.encodeToString(
+                payloadJson.toByteArray(),
+                Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
+            )
+            val idToken = "eyJhbGciOiJub25lIn0.$payloadB64.sig"
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Content-Type", "application/json")
+                    .setBody(
+                        """{"access_token":"new-at","refresh_token":"new-rt","token_type":"Bearer","expires_in":3600,"id_token":"$idToken"}"""
+                    )
+            )
+
+            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            store.saveAccountSub("sub-old")
+            store.saveUserEmail("old@example.com")
+            db.syncItemDao().upsert(
+                SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L)
+            )
+            db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "a1", "Camera", 1L))
+            BackupProgressBus.update(SyncProgress(isRunning = false, completedCount = 2, totalCount = 2))
+
+            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
+            val vm = SettingsViewModel(
+                appContext = app,
+                authManager = auth,
+                authStore = store,
+                syncItemDao = db.syncItemDao(),
+                folderAlbumDao = db.folderAlbumDao(),
+                prefsStore = SyncPreferencesStore.getInstance(app),
+                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                progressBus = BackupProgressBus,
+                ioDispatcher = dispatcher
+            )
+
+            val serviceConfig = AuthorizationServiceConfiguration(
+                Uri.parse("$baseUrl/auth"),
+                Uri.parse("$baseUrl/token")
+            )
+            val authReq = AuthorizationRequest.Builder(
+                serviceConfig,
+                "123-abc.apps.googleusercontent.com",
+                ResponseTypeValues.CODE,
+                Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect")
+            ).build()
+            val authResp = AuthorizationResponse.Builder(authReq).setAuthorizationCode("code-2").build()
+
+            vm.handleAuthResponse(authResp.toIntent())
+
+            assertTrue(vm.uiState.value.isSignedIn)
+            assertEquals("new@example.com", vm.uiState.value.email)
+            assertEquals(0, db.syncItemDao().getAll().size)
+            assertNull(db.folderAlbumDao().getByBucket("Camera"))
+            assertEquals(SyncProgress(), BackupProgressBus.progress.value)
+            auth.dispose()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun refreshSessionUpdatesResolvedBrowserNameAfterBrowserInstall() = runTest {
+        val (vm, auth) = buildVm()
+        assertNull(vm.uiState.value.resolvedBrowserName)
+
+        val operaPkg = "com.opera.browser"
+        val activityComponent = ComponentName(operaPkg, "com.opera.OperaActivity")
+        val serviceComponent = ComponentName(operaPkg, "com.opera.CustomTabsService")
+        val operaAppInfo = ApplicationInfo().apply {
+            packageName = operaPkg
+        }
+        @Suppress("DEPRECATION")
+        val pkgInfo = PackageInfo().apply {
+            packageName = operaPkg
+            versionName = "80.0"
+            applicationInfo = operaAppInfo
+            signatures = arrayOf(Signature("01020304"))
+            activities = arrayOf(
+                ActivityInfo().apply {
+                    packageName = operaPkg
+                    name = activityComponent.className
+                    applicationInfo = operaAppInfo
+                }
+            )
+            services = arrayOf(
+                ServiceInfo().apply {
+                    packageName = operaPkg
+                    name = serviceComponent.className
+                    applicationInfo = operaAppInfo
+                }
+            )
+        }
+        val shadowPm = Shadows.shadowOf(app.packageManager)
+        shadowPm.installPackage(pkgInfo)
+        val browserResolve = ResolveInfo().apply {
+            activityInfo = ActivityInfo().apply {
+                packageName = operaPkg
+                name = activityComponent.className
+                applicationInfo = operaAppInfo
+            }
+            filter = IntentFilter(android.content.Intent.ACTION_VIEW).apply {
+                addCategory(android.content.Intent.CATEGORY_DEFAULT)
+                addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+                addDataScheme("http")
+                addDataScheme("https")
+            }
+        }
+        val browserQueryIntent = android.content.Intent()
+            .setAction(android.content.Intent.ACTION_VIEW)
+            .addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+            .setData(Uri.fromParts("http", "", null))
+        @Suppress("DEPRECATION")
+        shadowPm.addResolveInfoForIntent(browserQueryIntent, browserResolve)
+
+        val customTabsResolve = ResolveInfo().apply {
+            serviceInfo = ServiceInfo().apply {
+                packageName = operaPkg
+                name = serviceComponent.className
+                applicationInfo = operaAppInfo
+            }
+        }
+        @Suppress("DEPRECATION")
+        shadowPm.addResolveInfoForIntent(
+            android.content.Intent(CustomTabsService.ACTION_CUSTOM_TABS_CONNECTION).setPackage(operaPkg),
+            customTabsResolve
+        )
+
+        vm.refreshSession()
+
+        assertEquals("Opera", vm.uiState.value.resolvedBrowserName)
         auth.dispose()
     }
 }
