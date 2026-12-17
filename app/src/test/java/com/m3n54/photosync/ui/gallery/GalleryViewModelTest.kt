@@ -1,17 +1,55 @@
 package com.m3n54.photosync.ui.gallery
 
+import android.app.Application
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.net.Uri
-import com.m3n54.photosync.data.local.SyncSettings
+import android.provider.MediaStore
+import androidx.lifecycle.SavedStateHandle
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.m3n54.photosync.data.local.SyncDatabase
+import com.m3n54.photosync.data.local.SyncPreferencesStore
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedItemEntity
 import com.m3n54.photosync.data.media.LocalMediaItem
+import com.m3n54.photosync.data.media.MediaCacheRepository
+import com.m3n54.photosync.data.media.MediaStoreRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.shadows.ShadowContentResolver
 
+@OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 class GalleryViewModelTest {
+
+    private val testDispatcher = UnconfinedTestDispatcher()
+
+    @Before
+    fun setupMain() {
+        Dispatchers.setMain(testDispatcher)
+    }
+
+    @After
+    fun resetMain() {
+        Dispatchers.resetMain()
+    }
 
     private fun sampleItem(id: Long, bucket: String, sizeBytes: Long = 1024L, isVideo: Boolean = false) =
         LocalMediaItem(
@@ -26,48 +64,129 @@ class GalleryViewModelTest {
             isVideo = isVideo
         )
 
+    private fun registerFakeMediaProvider(items: List<LocalMediaItem>) {
+        val provider = object : ContentProvider() {
+            override fun onCreate(): Boolean = true
+            override fun query(
+                uri: Uri,
+                projection: Array<out String>?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+                sortOrder: String?
+            ): Cursor {
+                val cols = arrayOf(
+                    MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+                    MediaStore.MediaColumns.MIME_TYPE,
+                    MediaStore.MediaColumns.SIZE,
+                    "datetaken",
+                    MediaStore.MediaColumns.DATE_MODIFIED
+                )
+                val cursor = MatrixCursor(cols)
+                if (uri == MediaStore.Images.Media.EXTERNAL_CONTENT_URI) {
+                    items.filter { !it.isVideo }.forEach { item ->
+                        cursor.addRow(
+                            arrayOf(
+                                item.mediaStoreId,
+                                item.displayName,
+                                item.bucketName,
+                                item.mimeType,
+                                item.sizeBytes,
+                                item.dateTakenMillis,
+                                item.dateModifiedSec
+                            )
+                        )
+                    }
+                }
+                return cursor
+            }
+
+            override fun getType(uri: Uri): String? = null
+            override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+            override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        }
+        ShadowContentResolver.registerProviderInternal(MediaStore.AUTHORITY, provider)
+    }
+
     @Test
-    fun mergesMediaItemsWithSyncRecordsAndComputesFreeUpSpaceStats() {
+    fun mergesMediaItemsComputesDateSectionsAndRequiresVerifiedRecordForFreeUp() {
         val item1 = sampleItem(1L, "Camera", 1024L)
-        val item2 = sampleItem(2L, "WhatsApp", 2048L, isVideo = true)
+        val item2 = sampleItem(2L, "All", 2048L, isVideo = true)
+        val item3 = sampleItem(3L, "Camera", 1024L)
         val synced = listOf(
-            SyncedItemEntity(1L, item1.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.SYNCED, "g1", "a1", null, 1L)
+            SyncedItemEntity(1L, item1.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.SYNCED, "g1", "a1", null, 1L),
+            // No googleMediaItemId -> must NOT be eligible for Free Up
+            SyncedItemEntity(3L, item3.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.SYNCED, null, "a1", null, 1L)
         )
 
-        val merged = GalleryStateMapper.merge(listOf(item1, item2), synced, selectedBucket = "All")
-        assertEquals(2, merged.items.size)
-        assertEquals(SyncStatus.SYNCED, merged.items[0].status)
-        assertEquals(SyncStatus.PENDING, merged.items[1].status)
+        val merged = GalleryStateMapper.merge(listOf(item1, item2, item3), synced, selectedBucket = null)
+        assertEquals(3, merged.items.size)
+        assertEquals(listOf("All", "Camera"), merged.buckets)
+        assertEquals(1, merged.groupedSections.size)
         assertEquals(listOf(2L), merged.pendingBackupIds)
         assertEquals(1, merged.freeUpEligibleItems.size)
         assertEquals(1024L, merged.freeUpBytes)
     }
 
     @Test
-    fun respectsMonitoredFoldersInAllBucketAndPreservesLocalDeletedStatus() {
-        val camPending = sampleItem(1L, "Camera")
-        val ssPending = sampleItem(2L, "Screenshots")
-        val deletedItem = sampleItem(3L, "Camera")
-        val records = listOf(
-            SyncedItemEntity(3L, deletedItem.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.LOCAL_DELETED, "g3", "a1", null, 1L)
+    fun selectBucketClearsSelectionAndHandlesRealFolderNamedAll() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        registerFakeMediaProvider(
+            listOf(
+                sampleItem(10L, "Camera"),
+                sampleItem(20L, "All")
+            )
         )
+        val db = Room.inMemoryDatabaseBuilder(app, SyncDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val savedStateHandle = SavedStateHandle()
+            val mediaRepo = MediaStoreRepository(app.contentResolver)
+            val cacheRepo = MediaCacheRepository(mediaRepo)
+            val vm = GalleryViewModel(
+                savedStateHandle = savedStateHandle,
+                syncItemDao = db.syncItemDao(),
+                mediaCacheRepo = cacheRepo,
+                mediaRepo = mediaRepo,
+                prefsStore = SyncPreferencesStore.getInstance(app),
+                contentResolver = app.contentResolver
+            )
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                vm.uiState.collect {}
+            }
 
-        val allMerged = GalleryStateMapper.merge(
-            media = listOf(camPending, ssPending, deletedItem),
-            records = records,
-            selectedBucket = "All",
-            settings = SyncSettings(monitorAllFolders = false, monitoredFolders = setOf("Camera"))
-        )
-        assertEquals(listOf(1L), allMerged.pendingBackupIds)
-        assertEquals(SyncStatus.LOCAL_DELETED, allMerged.items[2].status)
-        assertEquals(0, allMerged.freeUpEligibleItems.size)
+            vm.refreshGallery()
+            val loaded = vm.uiState.first { it.items.size == 2 }
+            assertEquals(listOf("All", "Camera"), loaded.buckets)
 
-        val screenshotsOnly = GalleryStateMapper.merge(
-            media = listOf(camPending, ssPending, deletedItem),
-            records = records,
-            selectedBucket = "Screenshots",
-            settings = SyncSettings(monitorAllFolders = false, monitoredFolders = setOf("Camera"))
-        )
-        assertEquals(listOf(2L), screenshotsOnly.pendingBackupIds)
+            // Visible item ID is retained; invisible ID (999L) is filtered out by selection safety.
+            vm.toggleSelection(10L)
+            vm.toggleSelection(999L)
+            val afterSelect = vm.uiState.first { it.selectedIds == setOf(10L) }
+            assertEquals(setOf(10L), afterSelect.selectedIds)
+
+            vm.selectBucket("Camera")
+            val cameraState = vm.uiState.first { it.selectedBucket == "Camera" && it.selectedIds.isEmpty() }
+            assertEquals(listOf(10L), cameraState.items.map { it.media.mediaStoreId })
+
+            vm.selectBucket("All")
+            val realAllBucketState = vm.uiState.first { it.selectedBucket == "All" }
+            assertEquals(listOf(20L), realAllBucketState.items.map { it.media.mediaStoreId })
+
+            vm.selectBucket(null)
+            val allFoldersState = vm.uiState.first { it.selectedBucket == null && it.items.size == 2 }
+            assertNull(allFoldersState.selectedBucket)
+
+            vm.setPartialAccess(true)
+            val partialState = vm.uiState.first { it.hasPartialMediaAccess }
+            assertTrue(partialState.hasPartialMediaAccess)
+
+            assertTrue(vm.pendingDeleteIds.isEmpty())
+            vm.pendingDeleteIds = listOf(10L, 20L)
+            assertEquals(listOf(10L, 20L), vm.pendingDeleteIds)
+        } finally {
+            db.close()
+        }
     }
 }

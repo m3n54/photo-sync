@@ -35,14 +35,6 @@ object DuplicateChecker {
         return fingerprint in index.syncedFingerprints
     }
 
-    @Deprecated("Replaced in Task 9")
-    fun isAlreadySynced(
-        mediaStoreId: Long,
-        fingerprint: String,
-        recordsById: Map<Long, SyncedItemEntity>,
-        syncedFingerprints: Set<String>
-    ): Boolean = isAlreadySynced(mediaStoreId, fingerprint, DuplicateIndex(recordsById, syncedFingerprints))
-
     fun isEligibleForFreeUp(
         item: LocalMediaItem,
         record: SyncedItemEntity?

@@ -64,18 +64,17 @@ import coil.request.ImageRequest
 import coil.request.videoFrameMillis
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.media.LocalMediaItem
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GalleryScreen(
     uiState: GalleryUiState,
     isSignedIn: Boolean,
     hasPermission: Boolean,
     onRequestPermission: () -> Unit,
-    onSelectBucket: (String) -> Unit,
+    onOpenAppSettings: () -> Unit = {},
+    onSelectBucket: (String?) -> Unit,
     onToggleSelect: (Long) -> Unit,
     onClearSelection: () -> Unit,
     onOpenViewer: (LocalMediaItem) -> Unit,
@@ -85,10 +84,6 @@ fun GalleryScreen(
     onOpenSettings: () -> Unit
 ) {
     var showFreeUpDialog by remember { mutableStateOf(false) }
-    val dateFormat = remember { SimpleDateFormat("dd MMM yyyy", Locale("id", "ID")) }
-    val grouped = remember(uiState.items) {
-        uiState.items.groupBy { dateFormat.format(Date(it.media.dateTakenMillis)) }
-    }
 
     Scaffold(
         topBar = {
@@ -119,15 +114,43 @@ fun GalleryScreen(
                     Text("Izinkan akses galeri foto & video untuk mulai mem-backup.")
                     Spacer(Modifier.size(12.dp))
                     Button(onClick = onRequestPermission) { Text("Berikan Izin Galeri") }
+                    Spacer(Modifier.size(8.dp))
+                    OutlinedButton(onClick = onOpenAppSettings) { Text("Buka Pengaturan Aplikasi") }
                 }
                 return@Scaffold
+            }
+
+            if (uiState.hasPartialMediaAccess) {
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Akses galeri sebagian aktif. Pilih foto tambahan atau beri akses penuh.",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onRequestPermission) { Text("Kelola") }
+                    }
+                }
             }
 
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(uiState.buckets) { bucket ->
+                item(key = "__all__") {
+                    FilterChip(
+                        selected = uiState.selectedBucket == null,
+                        onClick = { onSelectBucket(null) },
+                        label = { Text("Semua") }
+                    )
+                }
+                items(uiState.buckets, key = { it }) { bucket ->
                     FilterChip(
                         selected = uiState.selectedBucket == bucket,
                         onClick = { onSelectBucket(bucket) },
@@ -139,8 +162,12 @@ fun GalleryScreen(
             val progress = uiState.syncProgress
             if (progress.isRunning) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    val pctText = if (progress.currentBytesTotal > 0L) {
+                        val pct = ((progress.currentBytesUploaded * 100L) / progress.currentBytesTotal).coerceIn(0L, 100L)
+                        " ($pct%)"
+                    } else ""
                     Text(
-                        "Mengunggah ${progress.currentIndex}/${progress.totalCount}: ${progress.currentFileName}",
+                        "Mengunggah ${progress.currentIndex}/${progress.totalCount}$pctText: ${progress.currentFileName}",
                         style = MaterialTheme.typography.bodySmall
                     )
                     LinearProgressIndicator(
@@ -163,7 +190,10 @@ fun GalleryScreen(
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f)
                         )
-                        TextButton(onClick = onOpenSettings) { Text("Login Ulang") }
+                        Row {
+                            TextButton(onClick = onDismissBackupSummary) { Text("Tutup") }
+                            TextButton(onClick = onOpenSettings) { Text("Login Ulang") }
+                        }
                     }
                 }
             } else if (progress.completedCount > 0 || progress.failedCount > 0) {
@@ -185,11 +215,14 @@ fun GalleryScreen(
                 }
             }
 
-            val pendingIds = if (uiState.selectedIds.isNotEmpty()) {
-                uiState.selectedIds.toList()
-            } else {
-                uiState.pendingBackupIds
+            val selectedPendingIds = remember(uiState.selectedIds, uiState.items) {
+                val eligibleIds = uiState.items
+                    .filter { it.status == SyncStatus.PENDING || it.status == SyncStatus.FAILED }
+                    .map { it.media.mediaStoreId }
+                    .toSet()
+                uiState.selectedIds.filter { it in eligibleIds }
             }
+            val pendingIds = if (uiState.selectedIds.isNotEmpty()) selectedPendingIds else uiState.pendingBackupIds
 
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
@@ -224,15 +257,23 @@ fun GalleryScreen(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                grouped.forEach { (dateLabel, groupItems) ->
-                    item(span = { GridItemSpan(maxLineSpan) }) {
+                uiState.groupedSections.forEach { section ->
+                    item(
+                        key = "header_${section.dateLabel}",
+                        contentType = "date_header",
+                        span = { GridItemSpan(maxLineSpan) }
+                    ) {
                         Text(
-                            text = dateLabel,
+                            text = section.dateLabel,
                             style = MaterialTheme.typography.labelLarge,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
                         )
                     }
-                    items(groupItems, key = { it.media.mediaStoreId }) { entry ->
+                    items(
+                        items = section.items,
+                        key = { it.media.mediaStoreId },
+                        contentType = { "media_tile" }
+                    ) { entry ->
                         val isSelected = entry.media.mediaStoreId in uiState.selectedIds
                         MediaGridTile(
                             entry = entry,
@@ -284,7 +325,7 @@ private fun MediaGridTile(
     onLongClick: () -> Unit
 ) {
     val context = LocalContext.current
-    val request = remember(entry.media.contentUri) {
+    val request = remember(entry.media.contentUri, entry.media.isVideo) {
         ImageRequest.Builder(context)
             .data(entry.media.contentUri)
             .apply { if (entry.media.isVideo) videoFrameMillis(500) }
