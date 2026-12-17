@@ -1,0 +1,155 @@
+package com.m3n54.photosync.service
+
+import android.net.Uri
+import androidx.test.core.app.ApplicationProvider
+import com.m3n54.photosync.data.local.FolderAlbumDao
+import com.m3n54.photosync.data.local.FolderAlbumEntity
+import com.m3n54.photosync.data.local.SyncItemDao
+import com.m3n54.photosync.data.local.SyncStatus
+import com.m3n54.photosync.data.local.SyncedItemEntity
+import com.m3n54.photosync.data.media.LocalMediaItem
+import com.m3n54.photosync.domain.AuthTokenProvider
+import com.m3n54.photosync.domain.BatchCreateOutcome
+import com.m3n54.photosync.domain.BatchUploadItem
+import com.m3n54.photosync.domain.PhotosRemoteGateway
+import com.m3n54.photosync.domain.RemoteAlbumInfo
+import com.m3n54.photosync.domain.SyncProgress
+import com.m3n54.photosync.domain.UploadResult
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+@RunWith(RobolectricTestRunner::class)
+class SyncRunCoordinatorTest {
+
+    @After
+    fun cleanup() {
+        BackupProgressBus.resetAll()
+    }
+
+    private class ThrowingResetSyncItemDao(
+        private val onUpsertAll: (() -> Unit)? = null
+    ) : SyncItemDao {
+        override fun observeAll(): Flow<List<SyncedItemEntity>> = flowOf(emptyList())
+        override suspend fun getAll(): List<SyncedItemEntity> = emptyList()
+        override suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity> = emptyList()
+        override suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity> = emptyList()
+        override suspend fun upsert(item: SyncedItemEntity) = Unit
+        override suspend fun upsertAll(items: List<SyncedItemEntity>) {
+            onUpsertAll?.invoke()
+        }
+        override suspend fun updateStatusForIdsChunk(
+            ids: List<Long>,
+            status: SyncStatus,
+            updatedAt: Long
+        ) = Unit
+        override suspend fun resetStaleStatus(
+            fromStatus: SyncStatus,
+            toStatus: SyncStatus,
+            updatedAt: Long
+        ) {
+            throw RuntimeException("sqlite reset failed")
+        }
+        override suspend fun clearAll() = Unit
+    }
+
+    private val emptyFolderAlbumDao = object : FolderAlbumDao {
+        override suspend fun getByBucket(bucketName: String): FolderAlbumEntity? =
+            FolderAlbumEntity(bucketName, "album-1", bucketName, 1L)
+        override suspend fun upsert(entity: FolderAlbumEntity) = Unit
+        override suspend fun upsertAll(entities: List<FolderAlbumEntity>) = Unit
+        override suspend fun deleteByBucket(bucketName: String) = Unit
+        override suspend fun clearAll() = Unit
+    }
+
+    private val noopGateway = object : PhotosRemoteGateway {
+        override suspend fun uploadResumable(
+            accessToken: String,
+            contentUri: Uri,
+            fileName: String,
+            mimeType: String,
+            sizeBytes: Long,
+            onProgress: (Long, Long) -> Unit
+        ): UploadResult = UploadResult("tok", "sha")
+
+        override suspend fun listAppAlbums(accessToken: String): List<RemoteAlbumInfo> = emptyList()
+        override suspend fun createAlbum(accessToken: String, title: String): RemoteAlbumInfo =
+            RemoteAlbumInfo("album-1", title)
+        override suspend fun batchCreateMediaItems(
+            accessToken: String,
+            albumId: String?,
+            items: List<BatchUploadItem>
+        ): List<BatchCreateOutcome> = emptyList()
+    }
+
+    private val passThroughTokens = object : AuthTokenProvider {
+        override suspend fun <T> withFreshAccessToken(block: suspend (String) -> T): T = block("token")
+    }
+
+    @Test
+    fun releaseAlwaysRunsWhenResetStaleStatusThrowsInFinally() = runTest {
+        assertTrue(BackupProgressBus.tryAcquire())
+        BackupProgressBus.update(
+            SyncProgress(isRunning = true, currentIndex = 1, totalCount = 2, currentFileName = "a.jpg")
+        )
+
+        val coordinator = SyncRunCoordinator(
+            appContext = ApplicationProvider.getApplicationContext(),
+            tokenProvider = passThroughTokens,
+            syncItemDao = ThrowingResetSyncItemDao(),
+            folderAlbumDao = emptyFolderAlbumDao,
+            apiClient = noopGateway
+        )
+
+        coordinator.runWithExistingLock(emptyList())
+
+        assertFalse(BackupProgressBus.isSyncActive())
+        assertFalse(BackupProgressBus.progress.value.isRunning)
+    }
+
+    @Test
+    fun resetStaleStatusFailureDoesNotMaskOriginalExceptionAndStillReleasesLock() = runTest {
+        assertTrue(BackupProgressBus.tryAcquire())
+        BackupProgressBus.update(
+            SyncProgress(isRunning = true, currentIndex = 1, totalCount = 1, currentFileName = "b.jpg")
+        )
+
+        val coordinator = SyncRunCoordinator(
+            appContext = ApplicationProvider.getApplicationContext(),
+            tokenProvider = passThroughTokens,
+            syncItemDao = ThrowingResetSyncItemDao(
+                onUpsertAll = { throw IllegalStateException("original sync failure") }
+            ),
+            folderAlbumDao = emptyFolderAlbumDao,
+            apiClient = noopGateway
+        )
+
+        val item = LocalMediaItem(
+            mediaStoreId = 1L,
+            contentUri = Uri.parse("content://media/1"),
+            displayName = "b.jpg",
+            bucketName = "Camera",
+            mimeType = "image/jpeg",
+            sizeBytes = 100L,
+            dateTakenMillis = 1700000000000L,
+            dateModifiedSec = 1700000000L,
+            isVideo = false
+        )
+
+        val thrown = runCatching {
+            coordinator.runWithExistingLock(listOf(item))
+        }.exceptionOrNull()
+
+        assertTrue(thrown is IllegalStateException)
+        assertEquals("original sync failure", thrown?.message)
+        assertFalse(BackupProgressBus.isSyncActive())
+        assertFalse(BackupProgressBus.progress.value.isRunning)
+    }
+}

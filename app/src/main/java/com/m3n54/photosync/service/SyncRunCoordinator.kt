@@ -29,7 +29,8 @@ class SyncRunCoordinator(
     }
 
     /**
-     * Executes a locked sync run. Returns null when another sync already holds the lock.
+     * Executes a sync run assuming the caller already holds [BackupProgressBus.tryAcquire].
+     * Always recovers stale uploading rows and releases [BackupProgressBus] in `finally`.
      */
     suspend fun runWithExistingLock(
         queue: List<LocalMediaItem>,
@@ -54,8 +55,11 @@ class SyncRunCoordinator(
             }
         } finally {
             withContext(NonCancellable) {
-                recoverStaleUploadingRows()
-                BackupProgressBus.release()
+                try {
+                    runCatching { recoverStaleUploadingRows() }
+                } finally {
+                    BackupProgressBus.release()
+                }
             }
         }
         return lastProgress
