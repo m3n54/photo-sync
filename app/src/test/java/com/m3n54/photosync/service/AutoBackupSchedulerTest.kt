@@ -62,4 +62,18 @@ class AutoBackupSchedulerTest {
         val cancelled = wm.getWorkInfosForUniqueWork(AutoBackupScheduler.PERIODIC_WORK_NAME).get()
         assertTrue(cancelled.isEmpty() || cancelled.all { it.state == WorkInfo.State.CANCELLED })
     }
+
+    @Test
+    fun cancelAllCancelsBothPeriodicAndOneTimeWork() {
+        val wm = WorkManager.getInstance(context)
+        val settings = SyncSettings(autoBackupEnabled = true, wifiOnly = false, intervalHours = 6L)
+        AutoBackupScheduler.syncSchedule(context, settings)
+        AutoBackupScheduler.enqueueImmediate(context, settings)
+
+        AutoBackupScheduler.cancelAll(context)
+        val periodic = wm.getWorkInfosForUniqueWork(AutoBackupScheduler.PERIODIC_WORK_NAME).get()
+        val oneTime = wm.getWorkInfosForUniqueWork(AutoBackupScheduler.ONE_TIME_WORK_NAME).get()
+        assertTrue(periodic.isEmpty() || periodic.all { it.state == WorkInfo.State.CANCELLED })
+        assertTrue(oneTime.isEmpty() || oneTime.all { it.state == WorkInfo.State.CANCELLED })
+    }
 }

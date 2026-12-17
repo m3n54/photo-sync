@@ -3,44 +3,98 @@ package com.m3n54.photosync.service
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import androidx.core.app.NotificationCompat
+import com.m3n54.photosync.MainActivity
 import com.m3n54.photosync.data.media.MediaPermissionsHelper
 import com.m3n54.photosync.domain.SyncProgress
-import androidx.core.app.NotificationCompat
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 object BackupNotificationHelper {
     const val CHANNEL_ID = "backup_progress"
     const val NOTIFICATION_ID = 1001
+    private const val THROTTLE_MS = 500L
+
+    private val channelCreated = AtomicBoolean(false)
+    private val lastNotifyTimeMs = AtomicLong(0L)
 
     fun createChannel(context: Context) {
+        if (!channelCreated.compareAndSet(false, true)) return
         val channel = NotificationChannel(
             CHANNEL_ID,
             "Photo Backup Progress",
             NotificationManager.IMPORTANCE_LOW
         )
-        context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        context.applicationContext
+            .getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(channel)
     }
 
     fun formatProgressText(progress: SyncProgress): String {
         return when {
-            progress.isRunning -> "Mengunggah ${progress.currentIndex}/${progress.totalCount}: ${progress.currentFileName}"
-            progress.authRequired -> "Sesi login kedaluwarsa. Buka app untuk login ulang via Opera."
-            else -> "Selesai: ${progress.completedCount} berhasil, ${progress.failedCount} gagal"
+            progress.isRunning && progress.currentBytesTotal > 0L -> {
+                val pct = ((progress.currentBytesUploaded * 100L) / progress.currentBytesTotal)
+                    .coerceIn(0L, 100L)
+                "Mengunggah ${progress.currentIndex}/${progress.totalCount} ($pct%): ${progress.currentFileName}"
+            }
+            progress.isRunning -> {
+                "Mengunggah ${progress.currentIndex}/${progress.totalCount}: ${progress.currentFileName}"
+            }
+            progress.authRequired -> {
+                "Sesi login kedaluwarsa. Buka app untuk login ulang via Opera."
+            }
+            else -> {
+                "Selesai: ${progress.completedCount} berhasil, ${progress.failedCount} gagal"
+            }
         }
     }
 
-    fun buildProgressNotification(context: Context, text: String, progress: Int, max: Int): Notification {
-        return NotificationCompat.Builder(context, CHANNEL_ID)
+    fun buildProgressNotification(
+        context: Context,
+        text: String,
+        progress: Int,
+        max: Int,
+        isRunning: Boolean = true
+    ): Notification {
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            context,
+            0,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle("Personal Photos Sync")
             .setContentText(text)
-            .setProgress(max, progress, max == 0)
-            .setOngoing(progress < max)
-            .build()
+            .setContentIntent(contentPendingIntent)
+            .setOngoing(isRunning)
+            .setAutoCancel(!isRunning)
+
+        if (isRunning) {
+            builder.setProgress(max, progress, max == 0)
+        } else {
+            builder.setProgress(0, 0, false)
+        }
+        return builder.build()
     }
 
     fun notifyProgressIfPermitted(context: Context, progress: SyncProgress) {
         if (!MediaPermissionsHelper.hasNotificationPermission(context)) return
+        val now = System.currentTimeMillis()
+        if (progress.isRunning) {
+            val prev = lastNotifyTimeMs.get()
+            if (now - prev < THROTTLE_MS) return
+            lastNotifyTimeMs.set(now)
+        } else {
+            lastNotifyTimeMs.set(now)
+        }
         createChannel(context)
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.notify(
@@ -49,7 +103,8 @@ object BackupNotificationHelper {
                 context = context,
                 text = formatProgressText(progress),
                 progress = progress.currentIndex,
-                max = progress.totalCount
+                max = progress.totalCount,
+                isRunning = progress.isRunning
             )
         )
     }

@@ -59,4 +59,10 @@ object AutoBackupScheduler {
             request
         )
     }
+
+    fun cancelAll(context: Context) {
+        val workManager = WorkManager.getInstance(context.applicationContext)
+        workManager.cancelUniqueWork(PERIODIC_WORK_NAME)
+        workManager.cancelUniqueWork(ONE_TIME_WORK_NAME)
+    }
 }
