@@ -1,7 +1,6 @@
 package com.m3n54.photosync.domain
 
 import com.m3n54.photosync.data.local.SyncSettings
-import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedItemEntity
 import com.m3n54.photosync.data.media.LocalMediaItem
 
@@ -16,15 +15,10 @@ object PendingQueueFilter {
         records: List<SyncedItemEntity>,
         settings: SyncSettings
     ): List<LocalMediaItem> {
-        val byId = records.associateBy { it.mediaStoreId }
-        val syncedFps = records
-            .filter { it.status == SyncStatus.SYNCED || it.status == SyncStatus.LOCAL_DELETED }
-            .map { it.fingerprint }
-            .toSet()
-
+        val index = DuplicateIndex.from(records)
         return media.filter { item ->
             isFolderMonitored(item.bucketName, settings) &&
-                !DuplicateChecker.isAlreadySynced(item.mediaStoreId, item.fingerprint, byId, syncedFps)
+                !DuplicateChecker.isAlreadySynced(item.mediaStoreId, item.fingerprint, index)
         }
     }
 }

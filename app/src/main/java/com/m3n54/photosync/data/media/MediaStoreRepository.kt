@@ -10,23 +10,67 @@ import kotlinx.coroutines.withContext
 class MediaStoreRepository(private val contentResolver: ContentResolver) {
 
     suspend fun loadAllMedia(): List<LocalMediaItem> = withContext(Dispatchers.IO) {
-        val images = queryCollection(
-            collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            isVideo = false,
-            defaultMime = "image/jpeg"
+        val combined = ArrayList<LocalMediaItem>(256)
+        combined.addAll(
+            queryCollection(
+                collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                isVideo = false,
+                defaultMime = "image/jpeg",
+                selection = null,
+                selectionArgs = null
+            )
         )
-        val videos = queryCollection(
-            collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            isVideo = true,
-            defaultMime = "video/mp4"
+        combined.addAll(
+            queryCollection(
+                collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                isVideo = true,
+                defaultMime = "video/mp4",
+                selection = null,
+                selectionArgs = null
+            )
         )
-        (images + videos).sortedByDescending { it.dateTakenMillis }
+        combined.sortByDescending { it.dateTakenMillis }
+        combined
     }
+
+    suspend fun loadMediaByIds(ids: Set<Long>): List<LocalMediaItem> = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext emptyList()
+        val combined = ArrayList<LocalMediaItem>(ids.size)
+        for (chunk in ids.chunked(250)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            val selection = "${MediaStore.MediaColumns._ID} IN ($placeholders)"
+            val args = chunk.map { it.toString() }.toTypedArray()
+            combined.addAll(
+                queryCollection(
+                    collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    isVideo = false,
+                    defaultMime = "image/jpeg",
+                    selection = selection,
+                    selectionArgs = args
+                )
+            )
+            combined.addAll(
+                queryCollection(
+                    collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    isVideo = true,
+                    defaultMime = "video/mp4",
+                    selection = selection,
+                    selectionArgs = args
+                )
+            )
+        }
+        combined.sortByDescending { it.dateTakenMillis }
+        combined
+    }
+
+    suspend fun loadMediaById(id: Long): LocalMediaItem? = loadMediaByIds(setOf(id)).firstOrNull()
 
     private fun queryCollection(
         collection: Uri,
         isVideo: Boolean,
-        defaultMime: String
+        defaultMime: String,
+        selection: String?,
+        selectionArgs: Array<String>?
     ): List<LocalMediaItem> {
         val results = mutableListOf<LocalMediaItem>()
         val projection = arrayOf(
@@ -38,9 +82,8 @@ class MediaStoreRepository(private val contentResolver: ContentResolver) {
             "datetaken",
             MediaStore.MediaColumns.DATE_MODIFIED
         )
-        val sortOrder = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
 
-        contentResolver.query(collection, projection, null, null, sortOrder)?.use { cursor ->
+        contentResolver.query(collection, projection, selection, selectionArgs, null)?.use { cursor ->
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
             val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
             val bucketCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
@@ -62,9 +105,9 @@ class MediaStoreRepository(private val contentResolver: ContentResolver) {
                     LocalMediaItem(
                         mediaStoreId = id,
                         contentUri = ContentUris.withAppendedId(collection, id),
-                        displayName = cursor.getString(nameCol) ?: "media_$id",
+                        displayName = cursor.getString(nameCol)?.takeIf { it.isNotBlank() } ?: "media_$id",
                         bucketName = cursor.getString(bucketCol)?.takeIf { it.isNotBlank() } ?: "Other",
-                        mimeType = cursor.getString(mimeCol) ?: defaultMime,
+                        mimeType = cursor.getString(mimeCol)?.takeIf { it.isNotBlank() } ?: defaultMime,
                         sizeBytes = size,
                         dateTakenMillis = effectiveDate,
                         dateModifiedSec = dateMod,

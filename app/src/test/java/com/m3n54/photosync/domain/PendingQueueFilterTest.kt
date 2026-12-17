@@ -70,4 +70,19 @@ class PendingQueueFilterTest {
         )
         assertEquals(listOf(1L, 3L), onlyCameraAndWhatsApp.map { it.mediaStoreId })
     }
+
+    @Test
+    fun includesInPlaceEditedMediaEvenWhenSameMediaStoreIdWasPreviouslySynced() {
+        val original = media(10L, "Camera")
+        val edited = original.copy(sizeBytes = 2048L, dateModifiedSec = 1700000999L)
+        val records = listOf(record(original, SyncStatus.SYNCED))
+
+        val pending = PendingQueueFilter.selectPendingItems(
+            media = listOf(edited),
+            records = records,
+            settings = SyncSettings(monitorAllFolders = true)
+        )
+
+        assertEquals(listOf(10L), pending.map { it.mediaStoreId })
+    }
 }
