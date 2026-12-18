@@ -322,4 +322,97 @@ class SyncRunCoordinatorTest {
         assertFalse(BackupProgressBus.isSyncActive())
         assertTrue(BackupProgressBus.progress.value.stoppedByUser)
     }
+
+    @Test
+    fun requestStopCommitsAlreadyUploadedItemsInActiveChunkBeforeStopping() = runTest {
+        assertTrue(BackupProgressBus.tryAcquire())
+        val latestStatusById = linkedMapOf<Long, SyncStatus>()
+        val batchCreateTokens = mutableListOf<String>()
+
+        val trackingDao = object : SyncItemDao {
+            override fun observeAll(): Flow<List<SyncedItemEntity>> = flowOf(emptyList())
+            override suspend fun getAll(): List<SyncedItemEntity> = emptyList()
+            override suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity> = emptyList()
+            override suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity> = emptyList()
+            override suspend fun upsert(item: SyncedItemEntity) = Unit
+            override suspend fun upsertAll(items: List<SyncedItemEntity>) {
+                items.forEach { latestStatusById[it.mediaStoreId] = it.status }
+            }
+            override suspend fun updateStatusForIdsChunk(
+                ids: List<Long>,
+                status: SyncStatus,
+                updatedAt: Long
+            ) = Unit
+            override suspend fun resetStaleStatus(
+                fromStatus: SyncStatus,
+                toStatus: SyncStatus,
+                updatedAt: Long
+            ) = Unit
+            override suspend fun clearAll() = Unit
+        }
+
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ): UploadResult {
+                if (fileName == "second.jpg") {
+                    BackupProgressBus.requestStop()
+                    kotlinx.coroutines.yield()
+                }
+                return UploadResult("tok-$fileName", "sha-$fileName")
+            }
+
+            override suspend fun listAppAlbums(accessToken: String) = emptyList<RemoteAlbumInfo>()
+            override suspend fun createAlbum(accessToken: String, title: String) =
+                RemoteAlbumInfo("album-1", title)
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> {
+                items.forEach { batchCreateTokens.add(it.uploadToken) }
+                return items.map { BatchCreateOutcome(it.uploadToken, true, "media-${it.uploadToken}", null) }
+            }
+        }
+
+        val coordinator = SyncRunCoordinator(
+            appContext = ApplicationProvider.getApplicationContext(),
+            tokenProvider = passThroughTokens,
+            syncItemDao = trackingDao,
+            folderAlbumDao = emptyFolderAlbumDao,
+            apiClient = gateway
+        )
+
+        val item1 = LocalMediaItem(
+            mediaStoreId = 10L,
+            contentUri = Uri.parse("content://media/10"),
+            displayName = "first.jpg",
+            bucketName = "Camera",
+            mimeType = "image/jpeg",
+            sizeBytes = 500L,
+            dateTakenMillis = 1700000000000L,
+            dateModifiedSec = 1700000000L,
+            isVideo = false
+        )
+        val item2 = item1.copy(
+            mediaStoreId = 11L,
+            contentUri = Uri.parse("content://media/11"),
+            displayName = "second.jpg"
+        )
+
+        val result = coordinator.runWithExistingLock(listOf(item1, item2))
+
+        assertEquals(listOf("tok-first.jpg"), batchCreateTokens)
+        assertTrue(result.stoppedByUser)
+        assertFalse(result.isRunning)
+        assertEquals(1, result.completedCount)
+        assertEquals(SyncStatus.SYNCED, latestStatusById[10L])
+        assertEquals(SyncStatus.PENDING, latestStatusById[11L])
+        assertFalse(BackupProgressBus.isSyncActive())
+    }
 }

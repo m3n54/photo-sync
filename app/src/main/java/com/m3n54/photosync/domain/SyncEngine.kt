@@ -7,6 +7,7 @@ import com.m3n54.photosync.data.media.LocalMediaItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class SyncProgress(
     val isRunning: Boolean = false,
@@ -26,7 +27,8 @@ class SyncEngine(
     private val syncItemDao: SyncItemDao,
     private val albumResolver: AlbumResolver,
     private val apiClient: PhotosRemoteGateway,
-    private val retryPolicy: RetryPolicy = RetryPolicy()
+    private val retryPolicy: RetryPolicy = RetryPolicy(),
+    private val shouldCommitPartialBatchOnCancel: () -> Boolean = { false }
 ) {
     private data class UploadedEntry(
         val item: LocalMediaItem,
@@ -84,6 +86,7 @@ class SyncEngine(
                     syncItemDao.upsertAll(uploadingEntities)
 
                     val failedUploadEntities = mutableListOf<SyncedItemEntity>()
+                    var chunkCancelled = false
                     try {
                         for (item in chunk) {
                             if (!isEpochValid(startEpoch)) break
@@ -150,10 +153,36 @@ class SyncEngine(
                                 )
                             }
                         }
+                    } catch (ce: CancellationException) {
+                        chunkCancelled = true
+                        throw ce
                     } finally {
                         withContext(NonCancellable) {
                             if (failedUploadEntities.isNotEmpty() && isEpochValid(startEpoch)) {
                                 syncItemDao.upsertAll(failedUploadEntities)
+                            }
+                            if (chunkCancelled &&
+                                uploadedChunk.isNotEmpty() &&
+                                isEpochValid(startEpoch) &&
+                                shouldCommitPartialBatchOnCancel()
+                            ) {
+                                val resolvedAlbumId = albumId
+                                if (resolvedAlbumId != null) {
+                                    withTimeoutOrNull(FLUSH_ON_STOP_TIMEOUT_MS) {
+                                        commitUploadedChunk(
+                                            bucketName = bucketName,
+                                            initialAlbumId = resolvedAlbumId,
+                                            uploadedChunk = uploadedChunk,
+                                            startEpoch = startEpoch,
+                                            inFlightItems = inFlightItems,
+                                            onAlbumResolved = { albumId = it },
+                                            onCompleted = { completed++ },
+                                            onFailed = { failed++ },
+                                            onAuthExpired = { authRequired = true },
+                                            treatTransportFailureAsPending = true
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -161,80 +190,18 @@ class SyncEngine(
                     if (!isEpochValid(startEpoch)) break
                     if (uploadedChunk.isEmpty()) continue
 
-                    try {
-                        var activeAlbumId = albumId!!
-                        val outcomes = try {
-                            batchCreateWithRetry(activeAlbumId, uploadedChunk)
-                        } catch (httpEx: HttpApiException) {
-                            if (httpEx.statusCode in listOf(400, 403, 404)) {
-                                albumResolver.evictBucket(bucketName)
-                                activeAlbumId = retryPolicy.execute {
-                                    tokenProvider.withFreshAccessToken { token ->
-                                        albumResolver.resolveOrCreateAlbumId(token, bucketName)
-                                    }
-                                }
-                                albumId = activeAlbumId
-                                batchCreateWithRetry(activeAlbumId, uploadedChunk)
-                            } else {
-                                throw httpEx
-                            }
-                        }
-
-                        if (!isEpochValid(startEpoch)) break
-
-                        val outcomeByToken = outcomes.mapNotNull { outcome ->
-                            outcome.uploadToken?.let { it to outcome }
-                        }.toMap()
-
-                        val committedEntities = uploadedChunk.mapIndexed { idx, entry ->
-                            inFlightItems.remove(entry.item.mediaStoreId)
-                            val res = outcomeByToken[entry.uploadToken] ?: outcomes.getOrNull(idx)
-                            val mediaId = res?.mediaItemId?.takeIf { it.isNotBlank() }
-                            if (res?.success == true && mediaId != null) {
-                                completed++
-                                entity(
-                                    item = entry.item,
-                                    status = SyncStatus.SYNCED,
-                                    googleMediaId = mediaId,
-                                    googleAlbumId = activeAlbumId,
-                                    error = null,
-                                    contentSha256 = entry.contentSha256
-                                )
-                            } else {
-                                failed++
-                                entity(
-                                    item = entry.item,
-                                    status = SyncStatus.FAILED,
-                                    googleMediaId = null,
-                                    googleAlbumId = activeAlbumId,
-                                    error = res?.errorMessage ?: "batchCreate ditolak",
-                                    contentSha256 = null
-                                )
-                            }
-                        }
-                        if (!isEpochValid(startEpoch)) break
-                        syncItemDao.upsertAll(committedEntities)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (authEx: AuthExpiredException) {
-                        authRequired = true
-                        throw authEx
-                    } catch (err: Exception) {
-                        if (!isEpochValid(startEpoch)) break
-                        val failedEntities = uploadedChunk.map { entry ->
-                            failed++
-                            inFlightItems.remove(entry.item.mediaStoreId)
-                            entity(
-                                entry.item,
-                                SyncStatus.FAILED,
-                                null,
-                                albumId,
-                                err.message ?: "batchCreate gagal",
-                                null
-                            )
-                        }
-                        syncItemDao.upsertAll(failedEntities)
-                    }
+                    commitUploadedChunk(
+                        bucketName = bucketName,
+                        initialAlbumId = albumId!!,
+                        uploadedChunk = uploadedChunk,
+                        startEpoch = startEpoch,
+                        inFlightItems = inFlightItems,
+                        onAlbumResolved = { albumId = it },
+                        onCompleted = { completed++ },
+                        onFailed = { failed++ },
+                        onAuthExpired = { authRequired = true },
+                        treatTransportFailureAsPending = false
+                    )
                 }
                 if (!isEpochValid(startEpoch)) break
             }
@@ -267,6 +234,94 @@ class SyncEngine(
                     inFlightItems.clear()
                 }
             }
+        }
+    }
+
+    private suspend fun commitUploadedChunk(
+        bucketName: String,
+        initialAlbumId: String,
+        uploadedChunk: List<UploadedEntry>,
+        startEpoch: Long,
+        inFlightItems: MutableMap<Long, LocalMediaItem>,
+        onAlbumResolved: (String) -> Unit,
+        onCompleted: () -> Unit,
+        onFailed: () -> Unit,
+        onAuthExpired: () -> Unit,
+        treatTransportFailureAsPending: Boolean
+    ) {
+        try {
+            var activeAlbumId = initialAlbumId
+            val outcomes = try {
+                batchCreateWithRetry(activeAlbumId, uploadedChunk)
+            } catch (httpEx: HttpApiException) {
+                if (httpEx.statusCode in listOf(400, 403, 404)) {
+                    albumResolver.evictBucket(bucketName)
+                    activeAlbumId = retryPolicy.execute {
+                        tokenProvider.withFreshAccessToken { token ->
+                            albumResolver.resolveOrCreateAlbumId(token, bucketName)
+                        }
+                    }
+                    onAlbumResolved(activeAlbumId)
+                    batchCreateWithRetry(activeAlbumId, uploadedChunk)
+                } else {
+                    throw httpEx
+                }
+            }
+
+            if (!isEpochValid(startEpoch)) return
+
+            val outcomeByToken = outcomes.mapNotNull { outcome ->
+                outcome.uploadToken?.let { it to outcome }
+            }.toMap()
+
+            val committedEntities = uploadedChunk.mapIndexed { idx, entry ->
+                inFlightItems.remove(entry.item.mediaStoreId)
+                val res = outcomeByToken[entry.uploadToken] ?: outcomes.getOrNull(idx)
+                val mediaId = res?.mediaItemId?.takeIf { it.isNotBlank() }
+                if (res?.success == true && mediaId != null) {
+                    onCompleted()
+                    entity(
+                        item = entry.item,
+                        status = SyncStatus.SYNCED,
+                        googleMediaId = mediaId,
+                        googleAlbumId = activeAlbumId,
+                        error = null,
+                        contentSha256 = entry.contentSha256
+                    )
+                } else {
+                    onFailed()
+                    entity(
+                        item = entry.item,
+                        status = SyncStatus.FAILED,
+                        googleMediaId = null,
+                        googleAlbumId = activeAlbumId,
+                        error = res?.errorMessage ?: "batchCreate ditolak",
+                        contentSha256 = null
+                    )
+                }
+            }
+            if (!isEpochValid(startEpoch)) return
+            syncItemDao.upsertAll(committedEntities)
+        } catch (ce: CancellationException) {
+            if (!treatTransportFailureAsPending) throw ce
+        } catch (authEx: AuthExpiredException) {
+            onAuthExpired()
+            if (!treatTransportFailureAsPending) throw authEx
+        } catch (err: Exception) {
+            if (treatTransportFailureAsPending || !isEpochValid(startEpoch)) return
+            val failedEntities = uploadedChunk.map { entry ->
+                onFailed()
+                inFlightItems.remove(entry.item.mediaStoreId)
+                entity(
+                    entry.item,
+                    SyncStatus.FAILED,
+                    null,
+                    initialAlbumId,
+                    err.message ?: "batchCreate gagal",
+                    null
+                )
+            }
+            syncItemDao.upsertAll(failedEntities)
         }
     }
 
@@ -311,5 +366,6 @@ class SyncEngine(
     private companion object {
         const val MAX_BATCH_SIZE = 50
         const val PROGRESS_THROTTLE_MS = 250L
+        const val FLUSH_ON_STOP_TIMEOUT_MS = 10_000L
     }
 }

@@ -328,4 +328,109 @@ class SyncEngineTest {
         assertEquals(0, db.syncItemDao().getAll().size)
         assertFalse(progressUpdates.any { !it.isRunning })
     }
+
+    @Test
+    fun flushesAlreadyUploadedItemsInChunkViaBatchCreateWhenStoppedMidChunk() = runTest {
+        val batchCreateCalls = mutableListOf<List<String>>()
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ): UploadResult {
+                if (fileName == "IMG_3.jpg") {
+                    throw CancellationException("Stopped by user")
+                }
+                return UploadResult("tok-$fileName", "sha-$fileName")
+            }
+
+            override suspend fun listAppAlbums(accessToken: String) = listOf(RemoteAlbumInfo("alb", "Camera"))
+            override suspend fun createAlbum(accessToken: String, title: String) = RemoteAlbumInfo("alb", title)
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> {
+                batchCreateCalls.add(items.map { it.uploadToken })
+                return items.map { BatchCreateOutcome(it.uploadToken, true, "m-${it.uploadToken}", null) }
+            }
+        }
+
+        val engine = SyncEngine(
+            tokenProvider = passThroughTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L),
+            shouldCommitPartialBatchOnCancel = { true }
+        )
+
+        var lastProgress = SyncProgress()
+        try {
+            engine.syncItems(items(3)) { lastProgress = it }
+        } catch (_: CancellationException) {
+            // expected
+        }
+
+        assertEquals(listOf(listOf("tok-IMG_1.jpg", "tok-IMG_2.jpg")), batchCreateCalls)
+        assertEquals(2, lastProgress.completedCount)
+        assertEquals(0, lastProgress.failedCount)
+        assertEquals(listOf(1L, 2L), db.syncItemDao().getByStatus(SyncStatus.SYNCED).map { it.mediaStoreId })
+        assertEquals(listOf(3L), db.syncItemDao().getByStatus(SyncStatus.PENDING).map { it.mediaStoreId })
+        assertEquals(0, db.syncItemDao().getByStatus(SyncStatus.UPLOADING).size)
+    }
+
+    @Test
+    fun revertsAlreadyUploadedItemsToPendingIfFlushOnStopBatchCreateFails() = runTest {
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ): UploadResult {
+                if (fileName == "IMG_2.jpg") {
+                    throw CancellationException("Stopped by user")
+                }
+                return UploadResult("tok-$fileName", "sha-$fileName")
+            }
+
+            override suspend fun listAppAlbums(accessToken: String) = listOf(RemoteAlbumInfo("alb", "Camera"))
+            override suspend fun createAlbum(accessToken: String, title: String) = RemoteAlbumInfo("alb", title)
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> {
+                throw IOException("Network offline during flush")
+            }
+        }
+
+        val engine = SyncEngine(
+            tokenProvider = passThroughTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L),
+            shouldCommitPartialBatchOnCancel = { true }
+        )
+
+        var lastProgress = SyncProgress()
+        try {
+            engine.syncItems(items(2)) { lastProgress = it }
+        } catch (_: CancellationException) {
+            // expected
+        }
+
+        assertEquals(0, lastProgress.completedCount)
+        assertEquals(0, lastProgress.failedCount)
+        assertEquals(listOf(1L, 2L), db.syncItemDao().getByStatus(SyncStatus.PENDING).map { it.mediaStoreId })
+        assertEquals(0, db.syncItemDao().getByStatus(SyncStatus.FAILED).size)
+        assertEquals(0, db.syncItemDao().getByStatus(SyncStatus.UPLOADING).size)
+    }
 }

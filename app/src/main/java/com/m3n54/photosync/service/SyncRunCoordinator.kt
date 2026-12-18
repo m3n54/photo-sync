@@ -50,7 +50,8 @@ class SyncRunCoordinator(
             tokenProvider = tokenProvider,
             syncItemDao = syncItemDao,
             albumResolver = resolver,
-            apiClient = apiClient
+            apiClient = apiClient,
+            shouldCommitPartialBatchOnCancel = { BackupProgressBus.isStopRequested() }
         )
         try {
             if (queue.isNotEmpty() && tokenProvider.currentEpoch() == startEpoch) {
