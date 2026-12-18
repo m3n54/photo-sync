@@ -11,6 +11,8 @@ import com.m3n54.photosync.domain.PhotosRemoteGateway
 import com.m3n54.photosync.domain.SyncEngine
 import com.m3n54.photosync.domain.SyncProgress
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class SyncRunCoordinator(
@@ -51,13 +53,56 @@ class SyncRunCoordinator(
             apiClient = apiClient
         )
         try {
-            if (queue.isNotEmpty()) {
-                engine.syncItems(queue) { progress ->
-                    if (tokenProvider.currentEpoch() == startEpoch) {
-                        lastProgress = progress
-                        BackupProgressBus.update(progress)
-                        BackupNotificationHelper.notifyProgressIfPermitted(appContext, progress)
-                        onProgressUpdate(progress)
+            if (queue.isNotEmpty() && tokenProvider.currentEpoch() == startEpoch) {
+                if (BackupProgressBus.isStopRequested()) {
+                    lastProgress = SyncProgress(
+                        isRunning = false,
+                        totalCount = queue.size,
+                        stoppedByUser = true
+                    )
+                    BackupProgressBus.update(lastProgress)
+                    BackupNotificationHelper.notifyProgressIfPermitted(appContext, lastProgress)
+                    onProgressUpdate(lastProgress)
+                } else {
+                    coroutineScope {
+                        val syncJob = launch {
+                            engine.syncItems(queue) { progress ->
+                                if (tokenProvider.currentEpoch() == startEpoch) {
+                                    val adjusted = if (!progress.isRunning && BackupProgressBus.isStopRequested()) {
+                                        progress.copy(stoppedByUser = true)
+                                    } else {
+                                        progress
+                                    }
+                                    lastProgress = adjusted
+                                    BackupProgressBus.update(adjusted)
+                                    BackupNotificationHelper.notifyProgressIfPermitted(appContext, adjusted)
+                                    onProgressUpdate(adjusted)
+                                }
+                            }
+                        }
+                        BackupProgressBus.registerStopTarget(syncJob)
+                        try {
+                            syncJob.join()
+                        } finally {
+                            BackupProgressBus.clearStopTarget(syncJob)
+                        }
+                    }
+                    if (
+                        BackupProgressBus.isStopRequested() &&
+                        !lastProgress.stoppedByUser &&
+                        tokenProvider.currentEpoch() == startEpoch
+                    ) {
+                        lastProgress = lastProgress.copy(
+                            isRunning = false,
+                            totalCount = queue.size,
+                            currentFileName = "",
+                            currentBytesUploaded = 0L,
+                            currentBytesTotal = 0L,
+                            stoppedByUser = true
+                        )
+                        BackupProgressBus.update(lastProgress)
+                        BackupNotificationHelper.notifyProgressIfPermitted(appContext, lastProgress)
+                        onProgressUpdate(lastProgress)
                     }
                 }
             }

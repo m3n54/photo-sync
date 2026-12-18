@@ -66,6 +66,7 @@ class AutoBackupWorker(
             val lastProgress = syncRunCoordinator.runWithExistingLock(queue)
 
             when {
+                lastProgress.stoppedByUser -> Result.success()
                 lastProgress.authRequired -> Result.success()
                 lastProgress.failedCount > 0 && lastProgress.completedCount == 0 -> {
                     if (runAttemptCount >= MAX_RETRY_ATTEMPTS) Result.failure() else Result.retry()

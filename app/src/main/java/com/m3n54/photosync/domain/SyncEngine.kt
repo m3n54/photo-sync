@@ -17,7 +17,8 @@ data class SyncProgress(
     val currentBytesTotal: Long = 0L,
     val completedCount: Int = 0,
     val failedCount: Int = 0,
-    val authRequired: Boolean = false
+    val authRequired: Boolean = false,
+    val stoppedByUser: Boolean = false
 )
 
 class SyncEngine(

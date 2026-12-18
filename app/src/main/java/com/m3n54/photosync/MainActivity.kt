@@ -208,6 +208,9 @@ class MainActivity : ComponentActivity() {
                                 BackupForegroundService.startBackup(this@MainActivity, ids.toLongArray())
                                 galleryVm.clearSelection()
                             },
+                            onStopBackup = {
+                                BackupForegroundService.stopActiveUserBackup(this@MainActivity)
+                            },
                             onFreeUpSpace = triggerFreeUp,
                             onDismissBackupSummary = galleryVm::dismissBackupSummary,
                             onOpenSettings = { navController.navigate(SettingsRoute) }

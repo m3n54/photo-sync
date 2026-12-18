@@ -10,6 +10,7 @@
     <string name="action_manage">Kelola</string>
     <string name="action_relogin">Login Ulang</string>
     <string name="action_backup_count">Backup (%1$d)</string>
+    <string name="action_stop_backup">Hentikan</string>
     <string name="action_free_up_count">Free up (%1$d)</string>
     <string name="action_login_opera_first">Login Opera Dulu</string>
 
@@ -30,6 +31,7 @@
     <string name="sync_progress_uploading_percent">Mengunggah %1$d/%2$d (%3$d%%): %4$s</string>
     <string name="sync_auth_expired_banner">Sesi Google kedaluwarsa. Login ulang via Opera.</string>
     <string name="sync_summary_done">Backup selesai: %1$d berhasil, %2$d gagal</string>
+    <string name="sync_summary_stopped">Backup dihentikan: %1$d berhasil, %2$d gagal</string>
 
     <string name="free_up_dialog_title">Free up space</string>
     <string name="free_up_dialog_message">Hapus %1$d file (%2$s MB) dari memori HP? Hanya file yang sudah terkonfirmasi sukses ter-backup ke Google Photos yang akan dihapus.</string>
@@ -80,4 +82,5 @@
     <string name="notif_preparing">Menyiapkan backup...</string>
     <string name="notif_auth_expired">Sesi login kedaluwarsa. Buka app untuk login ulang via Opera.</string>
     <string name="notif_finished">Selesai: %1$d berhasil, %2$d gagal</string>
+    <string name="notif_stopped">Dihentikan: %1$d berhasil, %2$d gagal</string>
 </resources>

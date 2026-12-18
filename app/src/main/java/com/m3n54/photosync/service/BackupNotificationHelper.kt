@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicLong
 object BackupNotificationHelper {
     const val CHANNEL_ID = "backup_progress"
     const val NOTIFICATION_ID = 1001
+    private const val REQUEST_CODE_STOP = 1002
     private const val THROTTLE_MS = 500L
 
     private val channelCreated = AtomicBoolean(false)
@@ -57,6 +58,7 @@ object BackupNotificationHelper {
                 )
             }
             progress.authRequired -> context.getString(R.string.notif_auth_expired)
+            progress.stoppedByUser -> context.getString(R.string.notif_stopped, progress.completedCount, progress.failedCount)
             else -> context.getString(R.string.notif_finished, progress.completedCount, progress.failedCount)
         }
     }
@@ -72,6 +74,7 @@ object BackupNotificationHelper {
                 "Mengunggah ${progress.currentIndex}/${progress.totalCount}: ${progress.currentFileName}"
             }
             progress.authRequired -> "Sesi login kedaluwarsa. Buka app untuk login ulang via Opera."
+            progress.stoppedByUser -> "Dihentikan: ${progress.completedCount} berhasil, ${progress.failedCount} gagal"
             else -> "Selesai: ${progress.completedCount} berhasil, ${progress.failedCount} gagal"
         }
     }
@@ -103,10 +106,31 @@ object BackupNotificationHelper {
 
         if (isRunning) {
             builder.setProgress(max, progress, max == 0)
+            val stopIntent = Intent(context, BackupStopReceiver::class.java)
+                .setAction(BackupStopReceiver.ACTION_STOP_USER_BACKUP)
+            val stopPendingIntent = PendingIntent.getBroadcast(
+                context,
+                REQUEST_CODE_STOP,
+                stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(
+                R.drawable.ic_stop,
+                context.getString(R.string.action_stop_backup),
+                stopPendingIntent
+            )
         } else {
             builder.setProgress(0, 0, false)
         }
         return builder.build()
+    }
+
+    fun cancelNotification(context: Context) {
+        runCatching {
+            context.applicationContext
+                .getSystemService(NotificationManager::class.java)
+                .cancel(NOTIFICATION_ID)
+        }
     }
 
     fun notifyProgressIfPermitted(context: Context, progress: SyncProgress) {

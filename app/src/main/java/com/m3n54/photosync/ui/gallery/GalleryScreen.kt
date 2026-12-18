@@ -78,6 +78,7 @@ fun GalleryScreen(
     onClearSelection: () -> Unit,
     onOpenViewer: (LocalMediaItem) -> Unit,
     onStartBackup: (List<Long>) -> Unit,
+    onStopBackup: () -> Unit = {},
     onFreeUpSpace: (List<LocalMediaItem>) -> Unit,
     onDismissBackupSummary: () -> Unit = {},
     onOpenSettings: () -> Unit
@@ -171,31 +172,40 @@ fun GalleryScreen(
 
             val progress = uiState.syncProgress
             if (progress.isRunning) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    val progressLabel = if (progress.currentBytesTotal > 0L) {
-                        val pct = ((progress.currentBytesUploaded * 100L) / progress.currentBytesTotal)
-                            .coerceIn(0L, 100L)
-                            .toInt()
-                        stringResource(
-                            R.string.sync_progress_uploading_percent,
-                            progress.currentIndex,
-                            progress.totalCount,
-                            pct,
-                            progress.currentFileName
-                        )
-                    } else {
-                        stringResource(
-                            R.string.sync_progress_uploading,
-                            progress.currentIndex,
-                            progress.totalCount,
-                            progress.currentFileName
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        val progressLabel = if (progress.currentBytesTotal > 0L) {
+                            val pct = ((progress.currentBytesUploaded * 100L) / progress.currentBytesTotal)
+                                .coerceIn(0L, 100L)
+                                .toInt()
+                            stringResource(
+                                R.string.sync_progress_uploading_percent,
+                                progress.currentIndex,
+                                progress.totalCount,
+                                pct,
+                                progress.currentFileName
+                            )
+                        } else {
+                            stringResource(
+                                R.string.sync_progress_uploading,
+                                progress.currentIndex,
+                                progress.totalCount,
+                                progress.currentFileName
+                            )
+                        }
+                        Text(progressLabel, style = MaterialTheme.typography.bodySmall)
+                        LinearProgressIndicator(
+                            progress = { if (progress.totalCount > 0) progress.currentIndex.toFloat() / progress.totalCount else 0f },
+                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
                         )
                     }
-                    Text(progressLabel, style = MaterialTheme.typography.bodySmall)
-                    LinearProgressIndicator(
-                        progress = { if (progress.totalCount > 0) progress.currentIndex.toFloat() / progress.totalCount else 0f },
-                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
-                    )
+                    OutlinedButton(onClick = onStopBackup) {
+                        Text(stringResource(R.string.action_stop_backup))
+                    }
                 }
             } else if (progress.authRequired) {
                 Card(
@@ -222,7 +232,7 @@ fun GalleryScreen(
                         }
                     }
                 }
-            } else if (progress.completedCount > 0 || progress.failedCount > 0) {
+            } else if (progress.stoppedByUser || progress.completedCount > 0 || progress.failedCount > 0) {
                 Card(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
                 ) {
@@ -232,7 +242,12 @@ fun GalleryScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            stringResource(R.string.sync_summary_done, progress.completedCount, progress.failedCount),
+                            stringResource(
+                                if (progress.stoppedByUser) R.string.sync_summary_stopped
+                                else R.string.sync_summary_done,
+                                progress.completedCount,
+                                progress.failedCount
+                            ),
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f)
                         )

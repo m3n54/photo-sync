@@ -105,6 +105,45 @@ class BackupNotificationHelperTest {
             "Selesai: 3 berhasil, 1 gagal",
             BackupNotificationHelper.formatProgressText(context, finished)
         )
+
+        val stopped = SyncProgress(isRunning = false, completedCount = 2, failedCount = 0, stoppedByUser = true)
+        assertEquals(
+            "Dihentikan: 2 berhasil, 0 gagal",
+            BackupNotificationHelper.formatProgressText(context, stopped)
+        )
+    }
+
+    @Test
+    fun runningNotificationHasStopActionAndFinishedDoesNotAndStopReceiverCancelsActiveBus() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val runningNotification = BackupNotificationHelper.buildProgressNotification(
+            context = context,
+            text = "Mengunggah 1/3",
+            progress = 1,
+            max = 3,
+            isRunning = true
+        )
+        assertEquals(1, runningNotification.actions?.size ?: 0)
+        assertEquals(context.getString(R.string.action_stop_backup), runningNotification.actions[0].title.toString())
+
+        val stoppedNotification = BackupNotificationHelper.buildProgressNotification(
+            context = context,
+            text = "Dihentikan: 1 berhasil, 0 gagal",
+            progress = 1,
+            max = 3,
+            isRunning = false
+        )
+        assertEquals(0, stoppedNotification.actions?.size ?: 0)
+
+        assertTrue(BackupProgressBus.tryAcquire())
+        val job = kotlinx.coroutines.Job()
+        BackupProgressBus.registerStopTarget(job)
+        val stopIntent = android.content.Intent(context, BackupStopReceiver::class.java)
+            .setAction(BackupStopReceiver.ACTION_STOP_USER_BACKUP)
+        BackupStopReceiver().onReceive(context, stopIntent)
+        assertTrue(BackupProgressBus.isStopRequested())
+        assertTrue(job.isCancelled)
+        BackupProgressBus.resetAll()
     }
 
     @Test
@@ -117,6 +156,7 @@ class BackupNotificationHelperTest {
         assertNotNull(context.getDrawable(R.drawable.ic_delete_sweep))
         assertNotNull(context.getDrawable(R.drawable.ic_error))
         assertNotNull(context.getDrawable(R.drawable.ic_play_circle))
+        assertNotNull(context.getDrawable(R.drawable.ic_stop))
         assertEquals("Pengaturan & Akun", context.getString(R.string.settings_title))
         assertEquals("Progres Backup Foto", context.getString(R.string.notif_channel_name))
     }

@@ -241,4 +241,85 @@ class SyncRunCoordinatorTest {
         assertTrue(BackupProgressBus.isSyncActive())
         assertEquals(SyncProgress(), BackupProgressBus.progress.value)
     }
+
+    @Test
+    fun requestStopCancelsRunCleanlySetsStoppedByUserAndRevertsInFlightItems() = runTest {
+        assertTrue(BackupProgressBus.tryAcquire())
+        val upsertedStatuses = mutableListOf<Pair<Long, SyncStatus>>()
+
+        val trackingDao = object : SyncItemDao {
+            override fun observeAll(): Flow<List<SyncedItemEntity>> = flowOf(emptyList())
+            override suspend fun getAll(): List<SyncedItemEntity> = emptyList()
+            override suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity> = emptyList()
+            override suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity> = emptyList()
+            override suspend fun upsert(item: SyncedItemEntity) = Unit
+            override suspend fun upsertAll(items: List<SyncedItemEntity>) {
+                items.forEach { upsertedStatuses.add(it.mediaStoreId to it.status) }
+            }
+            override suspend fun updateStatusForIdsChunk(
+                ids: List<Long>,
+                status: SyncStatus,
+                updatedAt: Long
+            ) = Unit
+            override suspend fun resetStaleStatus(
+                fromStatus: SyncStatus,
+                toStatus: SyncStatus,
+                updatedAt: Long
+            ) = Unit
+            override suspend fun clearAll() = Unit
+        }
+
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ): UploadResult {
+                BackupProgressBus.requestStop()
+                kotlinx.coroutines.yield()
+                return UploadResult("tok", "sha")
+            }
+
+            override suspend fun listAppAlbums(accessToken: String): List<RemoteAlbumInfo> = emptyList()
+            override suspend fun createAlbum(accessToken: String, title: String): RemoteAlbumInfo =
+                RemoteAlbumInfo("album-1", title)
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> = emptyList()
+        }
+
+        val coordinator = SyncRunCoordinator(
+            appContext = ApplicationProvider.getApplicationContext(),
+            tokenProvider = passThroughTokens,
+            syncItemDao = trackingDao,
+            folderAlbumDao = emptyFolderAlbumDao,
+            apiClient = gateway
+        )
+
+        val item = LocalMediaItem(
+            mediaStoreId = 9L,
+            contentUri = Uri.parse("content://media/9"),
+            displayName = "pause_test.jpg",
+            bucketName = "Camera",
+            mimeType = "image/jpeg",
+            sizeBytes = 500L,
+            dateTakenMillis = 1700000000000L,
+            dateModifiedSec = 1700000000L,
+            isVideo = false
+        )
+
+        val result = coordinator.runWithExistingLock(listOf(item))
+
+        assertTrue(result.stoppedByUser)
+        assertFalse(result.isRunning)
+        assertEquals(0, result.completedCount)
+        assertTrue(upsertedStatuses.any { it.first == 9L && it.second == SyncStatus.PENDING })
+        assertFalse(BackupProgressBus.isSyncActive())
+        assertTrue(BackupProgressBus.progress.value.stoppedByUser)
+    }
 }

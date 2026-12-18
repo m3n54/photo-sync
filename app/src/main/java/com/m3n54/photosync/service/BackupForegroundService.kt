@@ -8,6 +8,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import androidx.work.WorkManager
 import com.m3n54.photosync.PhotoSyncApp
 import com.m3n54.photosync.data.media.MediaPermissionsHelper
 import com.m3n54.photosync.domain.DuplicateChecker
@@ -106,6 +107,7 @@ class BackupForegroundService : Service() {
                         container.syncRunCoordinator.runWithExistingLock(queue)
                     }
                 } finally {
+                    BackupProgressBus.clearStopTarget(job)
                     runCatching { if (wifiLock?.isHeld == true) wifiLock.release() }
                     runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
                     synchronized(stateLock) {
@@ -119,6 +121,7 @@ class BackupForegroundService : Service() {
                 }
             }
             activeJob.set(job)
+            BackupProgressBus.registerStopTarget(job)
             job.invokeOnCompletion {
                 synchronized(stateLock) {
                     activeJob.compareAndSet(job, null)
@@ -188,6 +191,19 @@ class BackupForegroundService : Service() {
         fun stopBackup(context: Context) {
             val intent = Intent(context, BackupForegroundService::class.java).setAction(ACTION_STOP)
             context.startService(intent)
+        }
+
+        fun stopActiveUserBackup(context: Context) {
+            val appContext = context.applicationContext
+            val wasActive = BackupProgressBus.isSyncActive()
+            BackupProgressBus.requestStop()
+            runCatching {
+                WorkManager.getInstance(appContext)
+                    .cancelUniqueWork(AutoBackupScheduler.ONE_TIME_WORK_NAME)
+            }
+            if (!wasActive) {
+                BackupNotificationHelper.cancelNotification(appContext)
+            }
         }
     }
 }
