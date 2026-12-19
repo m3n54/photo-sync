@@ -53,7 +53,8 @@ data class GalleryUiState(
     val freeUpEligibleItems: List<LocalMediaItem> = emptyList(),
     val freeUpBytes: Long = 0L,
     val syncProgress: SyncProgress = SyncProgress(),
-    val hasPartialMediaAccess: Boolean = false
+    val hasPartialMediaAccess: Boolean = false,
+    val gridColumns: Int = SyncSettings.DEFAULT_GRID_COLUMNS
 )
 
 object GalleryStateMapper {
@@ -124,7 +125,11 @@ object GalleryStateMapper {
             selectedBucket = effectiveBucket,
             pendingBackupIds = pendingTargets,
             freeUpEligibleItems = freeUpTargets,
-            freeUpBytes = freeUpTargets.sumOf { it.sizeBytes }
+            freeUpBytes = freeUpTargets.sumOf { it.sizeBytes },
+            gridColumns = settings.galleryGridColumns.coerceIn(
+                SyncSettings.MIN_GRID_COLUMNS,
+                SyncSettings.MAX_GRID_COLUMNS
+            )
         )
     }
 }
@@ -192,6 +197,10 @@ class GalleryViewModel(
     fun selectBucket(bucket: String?) {
         selectedBucket.value = bucket
         selectedIds.value = emptySet()
+    }
+
+    fun setGalleryGridColumns(columns: Int) {
+        prefsStore.setGalleryGridColumns(columns)
     }
 
     fun toggleSelection(id: Long) {

@@ -12,6 +12,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.m3n54.photosync.data.local.SyncDatabase
 import com.m3n54.photosync.data.local.SyncPreferencesStore
+import com.m3n54.photosync.data.local.SyncSettings
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedItemEntity
 import com.m3n54.photosync.data.media.LocalMediaItem
@@ -185,6 +186,67 @@ class GalleryViewModelTest {
             assertTrue(vm.pendingDeleteIds.isEmpty())
             vm.pendingDeleteIds = listOf(10L, 20L)
             assertEquals(listOf(10L, 20L), vm.pendingDeleteIds)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun mergePropagatesAndClampsGridColumnsFromSettings() {
+        val item1 = sampleItem(1L, "Camera", 1024L)
+
+        val defaultState = GalleryStateMapper.merge(listOf(item1), emptyList(), selectedBucket = null)
+        assertEquals(SyncSettings.DEFAULT_GRID_COLUMNS, defaultState.gridColumns)
+
+        val fiveColState = GalleryStateMapper.merge(
+            listOf(item1),
+            emptyList(),
+            selectedBucket = null,
+            settings = SyncSettings(galleryGridColumns = 5)
+        )
+        assertEquals(5, fiveColState.gridColumns)
+
+        val clampedState = GalleryStateMapper.merge(
+            listOf(item1),
+            emptyList(),
+            selectedBucket = null,
+            settings = SyncSettings(galleryGridColumns = 10)
+        )
+        assertEquals(SyncSettings.MAX_GRID_COLUMNS, clampedState.gridColumns)
+    }
+
+    @Test
+    fun setGalleryGridColumnsUpdatesUiStateAndPersistsPreference() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        app.getSharedPreferences("photo_sync_prefs", android.content.Context.MODE_PRIVATE)
+            .edit().clear().commit()
+        registerFakeMediaProvider(listOf(sampleItem(10L, "Camera")))
+        val db = Room.inMemoryDatabaseBuilder(app, SyncDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            val mediaRepo = MediaStoreRepository(app.contentResolver)
+            val cacheRepo = MediaCacheRepository(mediaRepo)
+            val prefsStore = SyncPreferencesStore(app)
+            val vm = GalleryViewModel(
+                savedStateHandle = SavedStateHandle(),
+                syncItemDao = db.syncItemDao(),
+                mediaCacheRepo = cacheRepo,
+                mediaRepo = mediaRepo,
+                prefsStore = prefsStore,
+                contentResolver = app.contentResolver
+            )
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                vm.uiState.collect {}
+            }
+
+            assertEquals(3, vm.uiState.first { it.gridColumns == 3 }.gridColumns)
+
+            vm.setGalleryGridColumns(4)
+            assertEquals(4, vm.uiState.first { it.gridColumns == 4 }.gridColumns)
+            assertEquals(4, prefsStore.currentSettings().galleryGridColumns)
+
+            vm.setGalleryGridColumns(1)
+            assertEquals(2, vm.uiState.first { it.gridColumns == 2 }.gridColumns)
+            assertEquals(2, prefsStore.currentSettings().galleryGridColumns)
         } finally {
             db.close()
         }

@@ -30,6 +30,7 @@ class SyncPreferencesStoreTest {
         assertFalse(initial.requireCharging)
         assertTrue(initial.monitorAllFolders)
         assertTrue(initial.monitoredFolders.isEmpty())
+        assertEquals(SyncSettings.DEFAULT_GRID_COLUMNS, initial.galleryGridColumns)
 
         store.setAutoBackupEnabled(true)
         store.setWifiOnly(false)
@@ -63,5 +64,37 @@ class SyncPreferencesStoreTest {
         threads.forEach { it.join() }
 
         assertEquals(20, store.currentSettings().monitoredFolders.size)
+    }
+
+    @Test
+    fun persistsAndClampsGalleryGridColumns() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assertEquals(SyncSettings.DEFAULT_GRID_COLUMNS, store.currentSettings().galleryGridColumns)
+        assertEquals(3, store.currentSettings().galleryGridColumns)
+
+        store.setGalleryGridColumns(5)
+        assertEquals(5, store.currentSettings().galleryGridColumns)
+        assertEquals(5, store.settings.value.galleryGridColumns)
+
+        // New store instance reads persisted value
+        val reloaded = SyncPreferencesStore(context)
+        assertEquals(5, reloaded.currentSettings().galleryGridColumns)
+
+        // Clamping lower and upper bounds
+        store.setGalleryGridColumns(1)
+        assertEquals(SyncSettings.MIN_GRID_COLUMNS, store.currentSettings().galleryGridColumns)
+
+        store.setGalleryGridColumns(9)
+        assertEquals(SyncSettings.MAX_GRID_COLUMNS, store.currentSettings().galleryGridColumns)
+
+        // Out-of-range value written directly to SharedPreferences is clamped on read
+        context.getSharedPreferences("photo_sync_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putInt("gallery_grid_columns", 99)
+            .commit()
+        assertEquals(
+            SyncSettings.MAX_GRID_COLUMNS,
+            SyncPreferencesStore(context).currentSettings().galleryGridColumns
+        )
     }
 }
