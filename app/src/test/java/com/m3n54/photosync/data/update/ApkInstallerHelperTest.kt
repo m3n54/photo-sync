@@ -83,7 +83,7 @@ class ApkInstallerHelperTest {
     @Implements(FileProvider::class)
     class WindowsFileProviderShadow {
         @ForType(FileProvider::class)
-        private interface FileProviderReflector {
+        interface FileProviderReflector {
             @Direct
             @Static
             fun getUriForFile(context: Context, authority: String, file: File): Uri
