@@ -60,12 +60,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -109,6 +112,10 @@ fun GalleryScreen(
         GridTileMetrics.forColumns(uiState.gridColumns)
     }
 
+    LaunchedEffect(uiState.selectedIds.isNotEmpty()) {
+        if (uiState.selectedIds.isNotEmpty()) showGridMenu = false
+    }
+
     LaunchedEffect(uiState.gridColumns) {
         if (uiState.gridColumns != previousColumns) {
             val anchorIndex = gridState.firstVisibleItemIndex
@@ -141,6 +148,7 @@ fun GalleryScreen(
                                 (SyncSettings.MIN_GRID_COLUMNS..SyncSettings.MAX_GRID_COLUMNS).forEach { cols ->
                                     val isSelected = uiState.gridColumns == cols
                                     DropdownMenuItem(
+                                        modifier = Modifier.semantics { selected = isSelected },
                                         text = { Text(stringResource(R.string.grid_columns_option, cols)) },
                                         trailingIcon = if (isSelected) {
                                             {
@@ -385,6 +393,7 @@ fun GalleryScreen(
                             pinchPreviewTarget = scale
                         }
                     )
+                    .clipToBounds()
                     .graphicsLayer {
                         scaleX = pinchPreviewScale
                         scaleY = pinchPreviewScale
@@ -399,7 +408,7 @@ fun GalleryScreen(
                         Text(
                             text = section.dateLabel,
                             style = MaterialTheme.typography.labelLarge,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                            modifier = Modifier.animateItem().padding(horizontal = 8.dp, vertical = 8.dp)
                         )
                     }
                     items(

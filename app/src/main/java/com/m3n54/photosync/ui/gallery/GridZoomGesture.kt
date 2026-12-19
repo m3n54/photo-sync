@@ -7,8 +7,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.m3n54.photosync.data.local.SyncSettings
@@ -38,16 +38,21 @@ object GridPinchMath {
         minColumns: Int = SyncSettings.MIN_GRID_COLUMNS,
         maxColumns: Int = SyncSettings.MAX_GRID_COLUMNS
     ): GridPinchResult {
+        val clampedColumns = currentColumns.coerceIn(minColumns, maxColumns)
         if (!zoomChange.isFinite() || zoomChange <= 0f) {
             return GridPinchResult(
                 nextState = state,
                 newColumns = null,
-                previewScale = previewScaleFor(state.accumulatedZoom, currentColumns, minColumns, maxColumns)
+                previewScale = previewScaleFor(state.accumulatedZoom, clampedColumns, minColumns, maxColumns)
             )
         }
 
-        val clampedColumns = currentColumns.coerceIn(minColumns, maxColumns)
-        val nextZoom = (state.accumulatedZoom * zoomChange).coerceIn(0.5f, 2.0f)
+        val rawNextZoom = (state.accumulatedZoom * zoomChange).coerceIn(0.5f, 2.0f)
+        val nextZoom = when {
+            clampedColumns <= minColumns -> minOf(rawNextZoom, ZOOM_IN_THRESHOLD)
+            clampedColumns >= maxColumns -> maxOf(rawNextZoom, ZOOM_OUT_THRESHOLD)
+            else -> rawNextZoom
+        }
 
         return when {
             nextZoom >= ZOOM_IN_THRESHOLD && clampedColumns > minColumns -> {
@@ -107,7 +112,8 @@ data class GridTileMetrics(
     val spinnerSize: Dp
 ) {
     companion object {
-        fun forColumns(columns: Int): GridTileMetrics = when (columns.coerceIn(2, 5)) {
+        fun forColumns(columns: Int): GridTileMetrics =
+            when (columns.coerceIn(SyncSettings.MIN_GRID_COLUMNS, SyncSettings.MAX_GRID_COLUMNS)) {
             2 -> GridTileMetrics(
                 spacing = 6.dp,
                 cornerRadius = 8.dp,
@@ -165,12 +171,12 @@ fun Modifier.galleryPinchToResizeGrid(
 
     pointerInput(minColumns, maxColumns) {
         awaitEachGesture {
-            awaitFirstDown(requireUnconsumed = false)
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             var pinchState = GridPinchState()
             var isPinching = false
 
             do {
-                val event = awaitPointerEvent()
+                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
                 val pressedCount = event.changes.count { it.pressed }
                 if (pressedCount >= 2) {
                     isPinching = true
@@ -189,12 +195,12 @@ fun Modifier.galleryPinchToResizeGrid(
                         if (updated != null && updated != latestColumns) {
                             latestOnColumnsChanged(updated)
                         }
-                        event.changes.forEach { change ->
-                            if (change.positionChanged()) {
-                                change.consume()
-                            }
-                        }
                     }
+                    event.changes.forEach { it.consume() }
+                } else if (isPinching) {
+                    pinchState = GridPinchState()
+                    isPinching = false
+                    latestOnPreviewScaleChanged(1f)
                 }
             } while (event.changes.any { it.pressed })
 

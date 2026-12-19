@@ -61,6 +61,41 @@ class GridZoomGestureTest {
     }
 
     @Test
+    fun clampsAccumulatedZoomAtBoundsSoReversePinchRespondsCleanly() {
+        val overshootMin = GridPinchMath.onZoomDelta(
+            state = GridPinchState(),
+            currentColumns = 2,
+            zoomChange = 1.50f
+        )
+        assertNull(overshootMin.newColumns)
+        assertEquals(GridPinchMath.ZOOM_IN_THRESHOLD, overshootMin.nextState.accumulatedZoom, 0.001f)
+
+        val reverseFromMin = GridPinchMath.onZoomDelta(
+            state = overshootMin.nextState,
+            currentColumns = 2,
+            zoomChange = 0.60f
+        )
+        assertEquals(3, reverseFromMin.newColumns)
+        assertEquals(1f, reverseFromMin.nextState.accumulatedZoom, 0.001f)
+
+        val overshootMax = GridPinchMath.onZoomDelta(
+            state = GridPinchState(),
+            currentColumns = 5,
+            zoomChange = 0.50f
+        )
+        assertNull(overshootMax.newColumns)
+        assertEquals(GridPinchMath.ZOOM_OUT_THRESHOLD, overshootMax.nextState.accumulatedZoom, 0.001f)
+
+        val reverseFromMax = GridPinchMath.onZoomDelta(
+            state = overshootMax.nextState,
+            currentColumns = 5,
+            zoomChange = 1.60f
+        )
+        assertEquals(4, reverseFromMax.newColumns)
+        assertEquals(1f, reverseFromMax.nextState.accumulatedZoom, 0.001f)
+    }
+
+    @Test
     fun ignoresInvalidZoomChangeValues() {
         val zero = GridPinchMath.onZoomDelta(GridPinchState(1.1f), 3, 0f)
         assertNull(zero.newColumns)
