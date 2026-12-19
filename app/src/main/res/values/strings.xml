@@ -80,6 +80,24 @@
     <string name="settings_reset_confirm_title">Reset riwayat sync?</string>
     <string name="settings_reset_confirm_body">Daftar status backup dan peta album lokal akan dihapus. File di HP dan di Google Photos tidak dihapus.</string>
 
+    <string name="settings_update_title">Versi &amp; Pembaruan</string>
+    <string name="settings_update_current_version">Versi saat ini: v%1$s</string>
+    <string name="settings_update_check_button">Cek Update</string>
+    <string name="settings_update_checking">Memeriksa pembaruan...</string>
+    <string name="settings_update_up_to_date">Aplikasi sudah versi terbaru (v%1$s).</string>
+    <string name="settings_update_dialog_title">Update tersedia: %1$s</string>
+    <string name="settings_update_size_label">Ukuran file: %1$s MB</string>
+    <string name="settings_update_no_changelog">Tidak ada catatan rilis.</string>
+    <string name="settings_update_downloading">Mengunduh APK... %1$d%%</string>
+    <string name="settings_update_ready">Unduhan selesai. Siap dipasang.</string>
+    <string name="settings_update_btn_download">Download &amp; Install</string>
+    <string name="settings_update_btn_install">Install</string>
+    <string name="settings_update_btn_later">Nanti</string>
+    <string name="settings_update_btn_cancel">Batalkan</string>
+    <string name="settings_update_install_error">Gagal membuka installer APK.</string>
+    <string name="settings_update_check_failed">Gagal memeriksa pembaruan. Periksa koneksi internet Anda.</string>
+    <string name="settings_update_download_failed">Gagal mengunduh file APK. Silakan coba lagi.</string>
+
     <string name="notif_channel_name">Progres Backup Foto</string>
     <string name="notif_preparing">Menyiapkan backup...</string>
     <string name="notif_auth_expired">Sesi login kedaluwarsa. Buka app untuk login ulang via Opera.</string>

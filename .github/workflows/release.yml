@@ -1,0 +1,123 @@
+name: Build & Publish Android Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        # TODO(ci-security): pin action tags to full 40-char commit SHAs before first production release
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate tag format and derive version
+        id: version
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "Invalid tag format: $TAG (expected vMAJOR.MINOR.PATCH)" >&2
+            exit 1
+          fi
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+          MAJOR_NUM=$((10#$MAJOR))
+          MINOR_NUM=$((10#$MINOR))
+          PATCH_NUM=$((10#$PATCH))
+          if (( MINOR_NUM >= 100 || PATCH_NUM >= 100 )); then
+            echo "MINOR and PATCH must be < 100 for deterministic versionCode formula" >&2
+            exit 1
+          fi
+          if (( MAJOR_NUM > 214747 )); then
+            echo "MAJOR must be <= 214747 to avoid 32-bit versionCode overflow" >&2
+            exit 1
+          fi
+          VERSION_NAME="${MAJOR_NUM}.${MINOR_NUM}.${PATCH_NUM}"
+          VERSION_CODE=$(( MAJOR_NUM * 10000 + MINOR_NUM * 100 + PATCH_NUM ))
+          if (( VERSION_CODE < 1 )); then
+            echo "Computed versionCode must be >= 1" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate required secrets
+        shell: bash
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          for name in GOOGLE_CLIENT_ID RELEASE_KEYSTORE_BASE64 RELEASE_KEYSTORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD; do
+            if [[ -z "${!name}" ]]; then
+              echo "Missing required GitHub secret: $name" >&2
+              exit 1
+            fi
+          done
+
+      - name: Set up JDK 17
+        # TODO(ci-security): pin action tags to full 40-char commit SHAs before first production release
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        # TODO(ci-security): pin action tags to full 40-char commit SHAs before first production release
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Decode release keystore
+        shell: bash
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          umask 077
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "${RUNNER_TEMP}/release.jks"
+          chmod 600 "${RUNNER_TEMP}/release.jks"
+
+      - name: Build signed release APK
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          RELEASE_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          ./gradlew :app:assembleRelease \
+            -PversionName="${{ steps.version.outputs.version_name }}" \
+            -PversionCode="${{ steps.version.outputs.version_code }}" \
+            --no-daemon
+
+      - name: Prepare versioned APK artifact
+        shell: bash
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk "photo-sync-${{ steps.version.outputs.tag }}.apk"
+
+      - name: Create GitHub Release and upload APK
+        # TODO(ci-security): pin action tags to full 40-char commit SHAs before first production release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: photo-sync-${{ steps.version.outputs.tag }}.apk
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+
+      - name: Clean up decoded keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/release.jks"

@@ -14,6 +14,7 @@ import com.m3n54.photosync.data.local.SyncDatabase
 import com.m3n54.photosync.data.local.SyncPreferencesStore
 import com.m3n54.photosync.data.media.MediaCacheRepository
 import com.m3n54.photosync.data.media.MediaStoreRepository
+import com.m3n54.photosync.data.remote.AppUpdateClient
 import com.m3n54.photosync.data.remote.PhotosApiClient
 import com.m3n54.photosync.service.AutoBackupWorker
 import com.m3n54.photosync.service.BackupProgressBus
@@ -41,6 +42,7 @@ class AppContainer(context: Context) {
     val mediaRepo: MediaStoreRepository by lazy { MediaStoreRepository(appContext.contentResolver) }
     val mediaCacheRepo: MediaCacheRepository by lazy { MediaCacheRepository(mediaRepo) }
     val apiClient: PhotosApiClient by lazy { PhotosApiClient(httpClient, appContext.contentResolver) }
+    val appUpdateClient: AppUpdateClient by lazy { AppUpdateClient(httpClient = httpClient) }
 
     val syncRunCoordinator: SyncRunCoordinator by lazy {
         SyncRunCoordinator(
@@ -73,7 +75,8 @@ class AppContainer(context: Context) {
                     folderAlbumDao = database.folderAlbumDao(),
                     prefsStore = prefsStore,
                     mediaCacheRepo = mediaCacheRepo,
-                    progressBus = BackupProgressBus
+                    progressBus = BackupProgressBus,
+                    appUpdateClient = appUpdateClient
                 ) as T
 
                 else -> throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")

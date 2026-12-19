@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -22,6 +23,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -39,6 +41,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.m3n54.photosync.R
+import java.io.File
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -54,7 +58,12 @@ fun SettingsScreen(
     onRunAutoBackupNow: () -> Unit,
     onToggleMonitorAllFolders: (Boolean) -> Unit,
     onToggleMonitoredFolder: (String) -> Unit,
-    onResetHistory: () -> Unit
+    onResetHistory: () -> Unit,
+    onCheckForUpdates: () -> Unit = {},
+    onDownloadUpdate: () -> Unit = {},
+    onCancelDownload: () -> Unit = {},
+    onInstallUpdate: (File) -> Unit = {},
+    onDismissUpdateDialog: () -> Unit = {}
 ) {
     var showSignOutDialog by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
@@ -268,6 +277,43 @@ fun SettingsScreen(
                 }
             }
 
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.settings_update_title), style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        stringResource(R.string.settings_update_current_version, uiState.currentVersionName),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    when (val state = uiState.updateState) {
+                        is AppUpdateState.UpToDate -> Text(
+                            stringResource(R.string.settings_update_up_to_date, state.currentVersion),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                        is AppUpdateState.Error -> Text(
+                            state.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        else -> Unit
+                    }
+                    OutlinedButton(
+                        onClick = onCheckForUpdates,
+                        enabled = uiState.updateState !is AppUpdateState.Checking &&
+                            uiState.updateState !is AppUpdateState.Downloading,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (uiState.updateState is AppUpdateState.Checking) {
+                                stringResource(R.string.settings_update_checking)
+                            } else {
+                                stringResource(R.string.settings_update_check_button)
+                            }
+                        )
+                    }
+                }
+            }
+
             OutlinedButton(onClick = { showResetDialog = true }, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.settings_reset_history))
             }
@@ -316,6 +362,97 @@ fun SettingsScreen(
             dismissButton = {
                 TextButton(onClick = { showResetDialog = false }) {
                     Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
+
+    val activeUpdateState = uiState.updateState
+    if (
+        activeUpdateState is AppUpdateState.Available ||
+        activeUpdateState is AppUpdateState.Downloading ||
+        activeUpdateState is AppUpdateState.ReadyToInstall
+    ) {
+        val info = when (activeUpdateState) {
+            is AppUpdateState.Available -> activeUpdateState.info
+            is AppUpdateState.Downloading -> activeUpdateState.info
+            is AppUpdateState.ReadyToInstall -> activeUpdateState.info
+            else -> return
+        }
+        val sizeMb = if (info.apkSizeBytes > 0L) {
+            String.format(Locale.US, "%.1f", info.apkSizeBytes / (1024.0 * 1024.0))
+        } else {
+            "?"
+        }
+
+        AlertDialog(
+            onDismissRequest = {
+                if (activeUpdateState !is AppUpdateState.Downloading) onDismissUpdateDialog()
+            },
+            title = { Text(stringResource(R.string.settings_update_dialog_title, info.versionTag)) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        stringResource(R.string.settings_update_size_label, sizeMb),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        info.changelog.ifBlank { stringResource(R.string.settings_update_no_changelog) },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (activeUpdateState is AppUpdateState.Downloading) {
+                        Text(
+                            stringResource(R.string.settings_update_downloading, activeUpdateState.progressPercent),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        LinearProgressIndicator(
+                            progress = { activeUpdateState.progressPercent / 100f },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else if (activeUpdateState is AppUpdateState.ReadyToInstall) {
+                        Text(
+                            stringResource(R.string.settings_update_ready),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                        if (!activeUpdateState.installMessage.isNullOrBlank()) {
+                            Text(
+                                activeUpdateState.installMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                when (activeUpdateState) {
+                    is AppUpdateState.Available -> Button(onClick = onDownloadUpdate) {
+                        Text(stringResource(R.string.settings_update_btn_download))
+                    }
+                    is AppUpdateState.ReadyToInstall -> Button(
+                        onClick = { onInstallUpdate(activeUpdateState.apkFile) }
+                    ) {
+                        Text(stringResource(R.string.settings_update_btn_install))
+                    }
+                    is AppUpdateState.Downloading -> Unit
+                    else -> Unit
+                }
+            },
+            dismissButton = {
+                if (activeUpdateState is AppUpdateState.Downloading) {
+                    TextButton(onClick = onCancelDownload) {
+                        Text(stringResource(R.string.settings_update_btn_cancel))
+                    }
+                } else {
+                    TextButton(onClick = onDismissUpdateDialog) {
+                        Text(stringResource(R.string.settings_update_btn_later))
+                    }
                 }
             }
         )

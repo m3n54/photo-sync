@@ -17,6 +17,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.testing.WorkManagerTestInitHelper
+import com.m3n54.photosync.R
 import com.m3n54.photosync.auth.EncryptedAuthStore
 import com.m3n54.photosync.auth.GoogleAuthManager
 import com.m3n54.photosync.data.local.FolderAlbumEntity
@@ -26,16 +27,21 @@ import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedItemEntity
 import com.m3n54.photosync.data.media.MediaCacheRepository
 import com.m3n54.photosync.data.media.MediaStoreRepository
+import com.m3n54.photosync.data.remote.AppUpdateClient
+import com.m3n54.photosync.data.update.ApkInstallerHelper
 import com.m3n54.photosync.domain.SyncProgress
 import com.m3n54.photosync.service.BackupProgressBus
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
 import net.openid.appauth.AuthState
 import net.openid.appauth.AuthorizationException
 import net.openid.appauth.AuthorizationRequest
@@ -47,6 +53,7 @@ import net.openid.appauth.TokenResponse
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -58,6 +65,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -359,5 +367,429 @@ class SettingsViewModelTest {
 
         assertEquals("Opera", vm.uiState.value.resolvedBrowserName)
         auth.dispose()
+    }
+
+    @Test
+    fun checkForUpdatesReportsAvailableDownloadsAndTransitionsToReadyToInstall() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val apkBytes = byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(512) { 1 }
+            val apkUrl = server.url("/download/photo-sync.apk").toString()
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(
+                        """
+                        {
+                          "tag_name": "v9.0.0",
+                          "name": "Photo Sync v9.0.0",
+                          "body": "Perbaikan performa",
+                          "html_url": "https://github.com/m3n54/photo-sync/releases/tag/v9.0.0",
+                          "draft": false,
+                          "prerelease": false,
+                          "assets": [
+                            {
+                              "name": "photo-sync.apk",
+                              "browser_download_url": "$apkUrl",
+                              "size": ${apkBytes.size},
+                              "content_type": "application/vnd.android.package-archive"
+                            }
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(apkBytes))
+            )
+
+            val updateClient = AppUpdateClient(
+                httpClient = OkHttpClient(),
+                latestReleaseUrl = server.url("/latest").toString(),
+                currentVersionName = "1.0.0",
+                ioDispatcher = dispatcher,
+                allowHttpForTest = true
+            )
+            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
+            val vm = SettingsViewModel(
+                appContext = app,
+                authManager = auth,
+                authStore = store,
+                syncItemDao = db.syncItemDao(),
+                folderAlbumDao = db.folderAlbumDao(),
+                prefsStore = SyncPreferencesStore.getInstance(app),
+                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                progressBus = BackupProgressBus,
+                appUpdateClient = updateClient,
+                ioDispatcher = dispatcher
+            )
+
+            vm.checkForUpdates()
+            val available = vm.uiState.value.updateState
+            assertTrue(available is AppUpdateState.Available)
+            assertEquals("v9.0.0", (available as AppUpdateState.Available).info.versionTag)
+
+            vm.downloadUpdate()
+            val ready = vm.uiState.value.updateState
+            assertTrue(ready is AppUpdateState.ReadyToInstall)
+            val readyFile = (ready as AppUpdateState.ReadyToInstall).apkFile
+            assertEquals(ApkInstallerHelper.targetApkFile(app).canonicalPath, readyFile.canonicalPath)
+            assertTrue(readyFile.exists())
+
+            vm.dismissUpdateDialog()
+            assertEquals(AppUpdateState.Idle, vm.uiState.value.updateState)
+            auth.dispose()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun checkForUpdatesHandlesNetworkErrorCleanly() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(MockResponse().setResponseCode(503))
+            val updateClient = AppUpdateClient(
+                httpClient = OkHttpClient(),
+                latestReleaseUrl = server.url("/latest").toString(),
+                currentVersionName = "1.0.0",
+                ioDispatcher = dispatcher,
+                allowHttpForTest = true
+            )
+            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
+            val vm = SettingsViewModel(
+                appContext = app,
+                authManager = auth,
+                authStore = store,
+                syncItemDao = db.syncItemDao(),
+                folderAlbumDao = db.folderAlbumDao(),
+                prefsStore = SyncPreferencesStore.getInstance(app),
+                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                progressBus = BackupProgressBus,
+                appUpdateClient = updateClient,
+                ioDispatcher = dispatcher
+            )
+
+            vm.checkForUpdates()
+            assertTrue(vm.uiState.value.updateState is AppUpdateState.Error)
+            auth.dispose()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun unexpectedIoExceptionMapsToGenericIndonesianMessageWithoutLeakingDetails() = runTest {
+        val rawDetail = "internal-host.local:5432"
+        val failingClient = OkHttpClient.Builder()
+            .addInterceptor { throw IOException(rawDetail) }
+            .build()
+        val updateClient = AppUpdateClient(
+            httpClient = failingClient,
+            latestReleaseUrl = "https://api.github.com/repos/m3n54/photo-sync/releases/latest",
+            currentVersionName = "1.0.0",
+            ioDispatcher = dispatcher
+        )
+        val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+        val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
+        val vm = SettingsViewModel(
+            appContext = app,
+            authManager = auth,
+            authStore = store,
+            syncItemDao = db.syncItemDao(),
+            folderAlbumDao = db.folderAlbumDao(),
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+            progressBus = BackupProgressBus,
+            appUpdateClient = updateClient,
+            ioDispatcher = dispatcher
+        )
+
+        vm.checkForUpdates()
+        val errorState = vm.uiState.value.updateState as AppUpdateState.Error
+        assertEquals(app.getString(R.string.settings_update_check_failed), errorState.message)
+        assertFalse(errorState.message.contains(rawDetail))
+        auth.dispose()
+    }
+
+    @Test
+    fun installMessagesPopulateReadyToInstallStateInsideDialog() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val apkBytes = byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(256) { 2 }
+            val apkUrl = server.url("/download/photo-sync.apk").toString()
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(
+                        """
+                        {
+                          "tag_name": "v9.1.0",
+                          "name": "Photo Sync v9.1.0",
+                          "body": "Catatan",
+                          "html_url": "https://github.com/m3n54/photo-sync/releases/tag/v9.1.0",
+                          "draft": false,
+                          "prerelease": false,
+                          "assets": [
+                            {
+                              "name": "photo-sync.apk",
+                              "browser_download_url": "$apkUrl",
+                              "size": ${apkBytes.size},
+                              "content_type": "application/vnd.android.package-archive"
+                            }
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(apkBytes))
+            )
+
+            val updateClient = AppUpdateClient(
+                httpClient = OkHttpClient(),
+                latestReleaseUrl = server.url("/latest").toString(),
+                currentVersionName = "1.0.0",
+                ioDispatcher = dispatcher,
+                allowHttpForTest = true
+            )
+            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
+            val vm = SettingsViewModel(
+                appContext = app,
+                authManager = auth,
+                authStore = store,
+                syncItemDao = db.syncItemDao(),
+                folderAlbumDao = db.folderAlbumDao(),
+                prefsStore = SyncPreferencesStore.getInstance(app),
+                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                progressBus = BackupProgressBus,
+                appUpdateClient = updateClient,
+                ioDispatcher = dispatcher
+            )
+
+            vm.checkForUpdates()
+            vm.downloadUpdate()
+            assertTrue(vm.uiState.value.updateState is AppUpdateState.ReadyToInstall)
+            assertNull((vm.uiState.value.updateState as AppUpdateState.ReadyToInstall).installMessage)
+
+            vm.notifyInstallPermissionNeeded()
+            val afterPerm = vm.uiState.value.updateState as AppUpdateState.ReadyToInstall
+            assertTrue(!afterPerm.installMessage.isNullOrBlank())
+            assertTrue(afterPerm.installMessage!!.contains("Izinkan dari sumber ini"))
+
+            vm.notifyInstallError("Gagal membuka installer.")
+            val afterErr = vm.uiState.value.updateState as AppUpdateState.ReadyToInstall
+            assertEquals("Gagal membuka installer.", afterErr.installMessage)
+            auth.dispose()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun cancelDownloadResetsDownloadingBackToAvailable() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val chunk = byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(64 * 1024) { 1 }
+            val apkUrl = server.url("/download/slow.apk").toString()
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(
+                        """
+                        {
+                          "tag_name": "v9.2.0",
+                          "name": "Photo Sync v9.2.0",
+                          "body": "Slow download",
+                          "html_url": "https://github.com/m3n54/photo-sync/releases/tag/v9.2.0",
+                          "draft": false,
+                          "prerelease": false,
+                          "assets": [
+                            {
+                              "name": "slow.apk",
+                              "browser_download_url": "$apkUrl",
+                              "size": ${chunk.size},
+                              "content_type": "application/vnd.android.package-archive"
+                            }
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(chunk))
+                    .throttleBody(1024L, 500L, TimeUnit.MILLISECONDS)
+            )
+
+            val startedDownload = CompletableDeferred<Unit>()
+            val trackingClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    if (chain.request().url.encodedPath == "/download/slow.apk") {
+                        startedDownload.complete(Unit)
+                    }
+                    chain.proceed(chain.request())
+                }
+                .build()
+            val updateClient = AppUpdateClient(
+                httpClient = trackingClient,
+                latestReleaseUrl = server.url("/latest").toString(),
+                currentVersionName = "1.0.0",
+                ioDispatcher = Dispatchers.IO,
+                allowHttpForTest = true
+            )
+            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
+            val vm = SettingsViewModel(
+                appContext = app,
+                authManager = auth,
+                authStore = store,
+                syncItemDao = db.syncItemDao(),
+                folderAlbumDao = db.folderAlbumDao(),
+                prefsStore = SyncPreferencesStore.getInstance(app),
+                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                progressBus = BackupProgressBus,
+                appUpdateClient = updateClient,
+                ioDispatcher = dispatcher
+            )
+
+            vm.checkForUpdates()
+            withTimeout(5_000L) {
+                vm.uiState.first { it.updateState is AppUpdateState.Available }
+            }
+            assertTrue(vm.uiState.value.updateState is AppUpdateState.Available)
+
+            vm.downloadUpdate()
+            startedDownload.await()
+            assertTrue(vm.uiState.value.updateState is AppUpdateState.Downloading)
+
+            vm.cancelDownload()
+            val afterCancel = vm.uiState.value.updateState
+            assertTrue(afterCancel is AppUpdateState.Available)
+            assertEquals("v9.2.0", (afterCancel as AppUpdateState.Available).info.versionTag)
+            auth.dispose()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun cancelThenImmediateRetryDoesNotLetStaleJobClobberActiveDownload() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val chunk = byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(64 * 1024) { 1 }
+            val apkUrl = server.url("/download/retry.apk").toString()
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(
+                        """
+                        {
+                          "tag_name": "v9.3.0",
+                          "name": "Photo Sync v9.3.0",
+                          "body": "Retry test",
+                          "html_url": "https://github.com/m3n54/photo-sync/releases/tag/v9.3.0",
+                          "draft": false,
+                          "prerelease": false,
+                          "assets": [
+                            {
+                              "name": "retry.apk",
+                              "browser_download_url": "$apkUrl",
+                              "size": ${chunk.size},
+                              "content_type": "application/vnd.android.package-archive"
+                            }
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+            )
+            // First attempt stalls so cancellation hits mid-flight
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(chunk))
+                    .throttleBody(1024L, 500L, TimeUnit.MILLISECONDS)
+            )
+            // Second attempt also stalls so we can observe it stays Downloading
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(chunk))
+                    .throttleBody(1024L, 500L, TimeUnit.MILLISECONDS)
+            )
+
+            val firstStarted = CompletableDeferred<Unit>()
+            val secondStarted = CompletableDeferred<Unit>()
+            var attempt = 0
+            val trackingClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    if (chain.request().url.encodedPath == "/download/retry.apk") {
+                        attempt += 1
+                        if (attempt == 1) firstStarted.complete(Unit)
+                        else secondStarted.complete(Unit)
+                    }
+                    chain.proceed(chain.request())
+                }
+                .build()
+            val updateClient = AppUpdateClient(
+                httpClient = trackingClient,
+                latestReleaseUrl = server.url("/latest").toString(),
+                currentVersionName = "1.0.0",
+                ioDispatcher = Dispatchers.IO,
+                allowHttpForTest = true
+            )
+            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
+            try {
+                val vm = SettingsViewModel(
+                    appContext = app,
+                    authManager = auth,
+                    authStore = store,
+                    syncItemDao = db.syncItemDao(),
+                    folderAlbumDao = db.folderAlbumDao(),
+                    prefsStore = SyncPreferencesStore.getInstance(app),
+                    mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                    progressBus = BackupProgressBus,
+                    appUpdateClient = updateClient,
+                    ioDispatcher = dispatcher
+                )
+
+                vm.checkForUpdates()
+                withTimeout(5_000L) {
+                    vm.uiState.first { it.updateState is AppUpdateState.Available }
+                }
+
+                vm.downloadUpdate()
+                withTimeout(5_000L) { firstStarted.await() }
+                assertTrue(vm.uiState.value.updateState is AppUpdateState.Downloading)
+
+                // Cancel job1 and immediately launch job2
+                vm.cancelDownload()
+                vm.downloadUpdate()
+                withTimeout(5_000L) { secondStarted.await() }
+
+                // Give job1 a brief moment to unwind and confirm job2 stays Downloading
+                kotlinx.coroutines.delay(150L)
+                assertTrue(vm.uiState.value.updateState is AppUpdateState.Downloading)
+                vm.cancelDownload()
+            } finally {
+                auth.dispose()
+            }
+        } finally {
+            server.shutdown()
+        }
     }
 }
