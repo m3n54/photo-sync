@@ -26,6 +26,8 @@ import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedItemEntity
 import com.m3n54.photosync.data.media.MediaCacheRepository
 import com.m3n54.photosync.data.media.MediaStoreRepository
+import com.m3n54.photosync.data.remote.AppUpdateClient
+import com.m3n54.photosync.data.update.ApkInstallerHelper
 import com.m3n54.photosync.domain.SyncProgress
 import com.m3n54.photosync.service.BackupProgressBus
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +49,7 @@ import net.openid.appauth.TokenResponse
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -359,5 +362,120 @@ class SettingsViewModelTest {
 
         assertEquals("Opera", vm.uiState.value.resolvedBrowserName)
         auth.dispose()
+    }
+
+    @Test
+    fun checkForUpdatesReportsAvailableDownloadsAndTransitionsToReadyToInstall() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val apkBytes = byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(512) { 1 }
+            val apkUrl = server.url("/download/photo-sync.apk").toString()
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(
+                        """
+                        {
+                          "tag_name": "v9.0.0",
+                          "name": "Photo Sync v9.0.0",
+                          "body": "Perbaikan performa",
+                          "html_url": "https://github.com/m3n54/photo-sync/releases/tag/v9.0.0",
+                          "draft": false,
+                          "prerelease": false,
+                          "assets": [
+                            {
+                              "name": "photo-sync.apk",
+                              "browser_download_url": "$apkUrl",
+                              "size": ${apkBytes.size},
+                              "content_type": "application/vnd.android.package-archive"
+                            }
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(apkBytes))
+            )
+
+            val updateClient = AppUpdateClient(
+                httpClient = OkHttpClient(),
+                latestReleaseUrl = server.url("/latest").toString(),
+                currentVersionName = "1.0.0",
+                ioDispatcher = dispatcher,
+                allowHttpForTest = true
+            )
+            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
+            val vm = SettingsViewModel(
+                appContext = app,
+                authManager = auth,
+                authStore = store,
+                syncItemDao = db.syncItemDao(),
+                folderAlbumDao = db.folderAlbumDao(),
+                prefsStore = SyncPreferencesStore.getInstance(app),
+                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                progressBus = BackupProgressBus,
+                appUpdateClient = updateClient,
+                ioDispatcher = dispatcher
+            )
+
+            vm.checkForUpdates()
+            val available = vm.uiState.value.updateState
+            assertTrue(available is AppUpdateState.Available)
+            assertEquals("v9.0.0", (available as AppUpdateState.Available).info.versionTag)
+
+            vm.downloadUpdate()
+            val ready = vm.uiState.value.updateState
+            assertTrue(ready is AppUpdateState.ReadyToInstall)
+            val readyFile = (ready as AppUpdateState.ReadyToInstall).apkFile
+            assertEquals(ApkInstallerHelper.targetApkFile(app).canonicalPath, readyFile.canonicalPath)
+            assertTrue(readyFile.exists())
+
+            vm.dismissUpdateDialog()
+            assertEquals(AppUpdateState.Idle, vm.uiState.value.updateState)
+            auth.dispose()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun checkForUpdatesHandlesNetworkErrorCleanly() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(MockResponse().setResponseCode(503))
+            val updateClient = AppUpdateClient(
+                httpClient = OkHttpClient(),
+                latestReleaseUrl = server.url("/latest").toString(),
+                currentVersionName = "1.0.0",
+                ioDispatcher = dispatcher,
+                allowHttpForTest = true
+            )
+            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
+            val vm = SettingsViewModel(
+                appContext = app,
+                authManager = auth,
+                authStore = store,
+                syncItemDao = db.syncItemDao(),
+                folderAlbumDao = db.folderAlbumDao(),
+                prefsStore = SyncPreferencesStore.getInstance(app),
+                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                progressBus = BackupProgressBus,
+                appUpdateClient = updateClient,
+                ioDispatcher = dispatcher
+            )
+
+            vm.checkForUpdates()
+            assertTrue(vm.uiState.value.updateState is AppUpdateState.Error)
+            auth.dispose()
+        } finally {
+            server.shutdown()
+        }
     }
 }

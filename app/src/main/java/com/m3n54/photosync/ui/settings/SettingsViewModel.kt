@@ -13,6 +13,10 @@ import com.m3n54.photosync.data.local.SyncPreferencesStore
 import com.m3n54.photosync.data.local.SyncSettings
 import com.m3n54.photosync.data.media.MediaCacheRepository
 import com.m3n54.photosync.data.media.MediaStoreRepository
+import com.m3n54.photosync.data.remote.AppUpdateClient
+import com.m3n54.photosync.data.remote.AppUpdateInfo
+import com.m3n54.photosync.data.remote.UpdateCheckResult
+import com.m3n54.photosync.data.update.ApkInstallerHelper
 import com.m3n54.photosync.domain.OAuthClientIdValidator
 import com.m3n54.photosync.service.AutoBackupScheduler
 import com.m3n54.photosync.service.BackupForegroundService
@@ -26,6 +30,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+
+sealed interface AppUpdateState {
+    data object Idle : AppUpdateState
+    data object Checking : AppUpdateState
+    data class UpToDate(val currentVersion: String) : AppUpdateState
+    data class Available(val info: AppUpdateInfo) : AppUpdateState
+    data class Downloading(val info: AppUpdateInfo, val progressPercent: Int) : AppUpdateState
+    data class ReadyToInstall(val info: AppUpdateInfo, val apkFile: File) : AppUpdateState
+    data class Error(val message: String) : AppUpdateState
+}
 
 data class SettingsUiState(
     val isSignedIn: Boolean = false,
@@ -36,7 +51,9 @@ data class SettingsUiState(
     val resolvedBrowserName: String? = null,
     val syncSettings: SyncSettings = SyncSettings(),
     val availableBuckets: List<String> = emptyList(),
-    val statusMessage: String? = null
+    val statusMessage: String? = null,
+    val currentVersionName: String = BuildConfig.VERSION_NAME,
+    val updateState: AppUpdateState = AppUpdateState.Idle
 )
 
 class SettingsViewModel(
@@ -48,6 +65,7 @@ class SettingsViewModel(
     private val prefsStore: SyncPreferencesStore,
     private val mediaCacheRepo: MediaCacheRepository,
     private val progressBus: BackupProgressBus,
+    private val appUpdateClient: AppUpdateClient? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
 
@@ -213,6 +231,77 @@ class SettingsViewModel(
             }
             _uiState.update { it.copy(statusMessage = "Riwayat sync dan peta album direset.") }
         }
+    }
+
+    fun checkForUpdates() {
+        val client = appUpdateClient ?: return
+        val current = _uiState.value.updateState
+        if (current is AppUpdateState.Checking || current is AppUpdateState.Downloading) return
+
+        _uiState.update { it.copy(updateState = AppUpdateState.Checking, statusMessage = null) }
+        viewModelScope.launch {
+            runCatching { client.checkLatestRelease() }
+                .onSuccess { result ->
+                    _uiState.update {
+                        when (result) {
+                            is UpdateCheckResult.UpToDate -> it.copy(
+                                updateState = AppUpdateState.UpToDate(result.currentVersion)
+                            )
+                            is UpdateCheckResult.UpdateAvailable -> it.copy(
+                                updateState = AppUpdateState.Available(result.info)
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    val safeMsg = err.message?.take(140) ?: "Gagal memeriksa pembaruan."
+                    _uiState.update { it.copy(updateState = AppUpdateState.Error(safeMsg)) }
+                }
+        }
+    }
+
+    fun downloadUpdate() {
+        val client = appUpdateClient ?: return
+        val available = _uiState.value.updateState as? AppUpdateState.Available ?: return
+        val info = available.info
+
+        _uiState.update { it.copy(updateState = AppUpdateState.Downloading(info, 0)) }
+        viewModelScope.launch {
+            val destination = ApkInstallerHelper.targetApkFile(appContext)
+            runCatching {
+                client.downloadApk(info, destination) { pct ->
+                    _uiState.update { state ->
+                        if (state.updateState is AppUpdateState.Downloading) {
+                            state.copy(updateState = AppUpdateState.Downloading(info, pct))
+                        } else {
+                            state
+                        }
+                    }
+                }
+            }.onSuccess { apkFile ->
+                _uiState.update { it.copy(updateState = AppUpdateState.ReadyToInstall(info, apkFile)) }
+            }.onFailure { err ->
+                val safeMsg = err.message?.take(140) ?: "Gagal mengunduh file APK."
+                _uiState.update { it.copy(updateState = AppUpdateState.Error(safeMsg)) }
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        if (_uiState.value.updateState is AppUpdateState.Downloading) return
+        _uiState.update { it.copy(updateState = AppUpdateState.Idle) }
+    }
+
+    fun notifyInstallPermissionNeeded() {
+        _uiState.update {
+            it.copy(
+                statusMessage = "Aktifkan izin \"Izinkan dari sumber ini\", lalu tekan Install lagi."
+            )
+        }
+    }
+
+    fun notifyInstallError(message: String) {
+        _uiState.update { it.copy(statusMessage = message.take(140)) }
     }
 
     private companion object {
