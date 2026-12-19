@@ -12,10 +12,14 @@ data class SyncSettings(
     val requireCharging: Boolean = false,
     val monitorAllFolders: Boolean = true,
     val monitoredFolders: Set<String> = emptySet(),
-    val intervalHours: Long = DEFAULT_INTERVAL_HOURS
+    val intervalHours: Long = DEFAULT_INTERVAL_HOURS,
+    val galleryGridColumns: Int = DEFAULT_GRID_COLUMNS
 ) {
     companion object {
         const val DEFAULT_INTERVAL_HOURS = 6L
+        const val MIN_GRID_COLUMNS = 2
+        const val MAX_GRID_COLUMNS = 5
+        const val DEFAULT_GRID_COLUMNS = 3
     }
 }
 
@@ -58,6 +62,14 @@ class SyncPreferencesStore internal constructor(context: Context) {
         update { copy(intervalHours = validHours) }
     }
 
+    fun setGalleryGridColumns(columns: Int) {
+        val validColumns = columns.coerceIn(
+            SyncSettings.MIN_GRID_COLUMNS,
+            SyncSettings.MAX_GRID_COLUMNS
+        )
+        update { copy(galleryGridColumns = validColumns) }
+    }
+
     private inline fun update(transform: SyncSettings.() -> SyncSettings) {
         synchronized(this) {
             val next = _settings.value.transform()
@@ -68,6 +80,7 @@ class SyncPreferencesStore internal constructor(context: Context) {
                 .putBoolean(KEY_MONITOR_ALL_FOLDERS, next.monitorAllFolders)
                 .putStringSet(KEY_MONITORED_FOLDERS, next.monitoredFolders.toSet())
                 .putLong(KEY_INTERVAL_HOURS, next.intervalHours)
+                .putInt(KEY_GALLERY_GRID_COLUMNS, next.galleryGridColumns)
                 .apply()
             _settings.value = next
         }
@@ -82,7 +95,11 @@ class SyncPreferencesStore internal constructor(context: Context) {
             monitorAllFolders = prefs.getBoolean(KEY_MONITOR_ALL_FOLDERS, true),
             monitoredFolders = folders,
             intervalHours = prefs.getLong(KEY_INTERVAL_HOURS, SyncSettings.DEFAULT_INTERVAL_HOURS)
-                .coerceIn(1L, 24L)
+                .coerceIn(1L, 24L),
+            galleryGridColumns = prefs.getInt(
+                KEY_GALLERY_GRID_COLUMNS,
+                SyncSettings.DEFAULT_GRID_COLUMNS
+            ).coerceIn(SyncSettings.MIN_GRID_COLUMNS, SyncSettings.MAX_GRID_COLUMNS)
         )
     }
 
@@ -94,6 +111,7 @@ class SyncPreferencesStore internal constructor(context: Context) {
         private const val KEY_MONITOR_ALL_FOLDERS = "monitor_all_folders"
         private const val KEY_MONITORED_FOLDERS = "monitored_folders"
         private const val KEY_INTERVAL_HOURS = "interval_hours"
+        private const val KEY_GALLERY_GRID_COLUMNS = "gallery_grid_columns"
 
         @Volatile
         private var INSTANCE: SyncPreferencesStore? = null
