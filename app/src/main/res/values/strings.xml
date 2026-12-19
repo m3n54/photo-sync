@@ -91,7 +91,10 @@
     <string name="settings_update_btn_download">Download &amp; Install</string>
     <string name="settings_update_btn_install">Install</string>
     <string name="settings_update_btn_later">Nanti</string>
+    <string name="settings_update_btn_cancel">Batalkan</string>
     <string name="settings_update_install_error">Gagal membuka installer APK.</string>
+    <string name="settings_update_check_failed">Gagal memeriksa pembaruan. Periksa koneksi internet Anda.</string>
+    <string name="settings_update_download_failed">Gagal mengunduh file APK. Silakan coba lagi.</string>
 
     <string name="notif_channel_name">Progres Backup Foto</string>
     <string name="notif_preparing">Menyiapkan backup...</string>

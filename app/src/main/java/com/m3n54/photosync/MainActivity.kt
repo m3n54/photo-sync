@@ -259,6 +259,7 @@ class MainActivity : ComponentActivity() {
                             onResetHistory = settingsVm::resetSyncHistory,
                             onCheckForUpdates = settingsVm::checkForUpdates,
                             onDownloadUpdate = settingsVm::downloadUpdate,
+                            onCancelDownload = settingsVm::cancelDownload,
                             onInstallUpdate = { apkFile ->
                                 if (!ApkInstallerHelper.canRequestPackageInstalls(this@MainActivity)) {
                                     settingsVm.notifyInstallPermissionNeeded()

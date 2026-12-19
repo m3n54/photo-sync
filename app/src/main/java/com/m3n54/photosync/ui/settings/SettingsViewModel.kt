@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.m3n54.photosync.BuildConfig
+import com.m3n54.photosync.R
 import com.m3n54.photosync.auth.EncryptedAuthStore
 import com.m3n54.photosync.auth.GoogleAuthManager
 import com.m3n54.photosync.data.local.FolderAlbumDao
@@ -16,14 +17,19 @@ import com.m3n54.photosync.data.media.MediaStoreRepository
 import com.m3n54.photosync.data.remote.AppUpdateClient
 import com.m3n54.photosync.data.remote.AppUpdateInfo
 import com.m3n54.photosync.data.remote.UpdateCheckResult
+import com.m3n54.photosync.data.remote.UpdateException
 import com.m3n54.photosync.data.update.ApkInstallerHelper
 import com.m3n54.photosync.domain.OAuthClientIdValidator
 import com.m3n54.photosync.service.AutoBackupScheduler
 import com.m3n54.photosync.service.BackupForegroundService
 import com.m3n54.photosync.service.BackupProgressBus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,7 +44,11 @@ sealed interface AppUpdateState {
     data class UpToDate(val currentVersion: String) : AppUpdateState
     data class Available(val info: AppUpdateInfo) : AppUpdateState
     data class Downloading(val info: AppUpdateInfo, val progressPercent: Int) : AppUpdateState
-    data class ReadyToInstall(val info: AppUpdateInfo, val apkFile: File) : AppUpdateState
+    data class ReadyToInstall(
+        val info: AppUpdateInfo,
+        val apkFile: File,
+        val installMessage: String? = null
+    ) : AppUpdateState
     data class Error(val message: String) : AppUpdateState
 }
 
@@ -73,6 +83,8 @@ class SettingsViewModel(
         SettingsUiState(syncSettings = prefsStore.currentSettings())
     )
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
+
+    private var downloadJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -240,23 +252,28 @@ class SettingsViewModel(
 
         _uiState.update { it.copy(updateState = AppUpdateState.Checking, statusMessage = null) }
         viewModelScope.launch {
-            runCatching { client.checkLatestRelease() }
-                .onSuccess { result ->
-                    _uiState.update {
-                        when (result) {
-                            is UpdateCheckResult.UpToDate -> it.copy(
-                                updateState = AppUpdateState.UpToDate(result.currentVersion)
-                            )
-                            is UpdateCheckResult.UpdateAvailable -> it.copy(
-                                updateState = AppUpdateState.Available(result.info)
-                            )
-                        }
+            try {
+                val result = client.checkLatestRelease()
+                _uiState.update {
+                    when (result) {
+                        is UpdateCheckResult.UpToDate -> it.copy(
+                            updateState = AppUpdateState.UpToDate(result.currentVersion)
+                        )
+                        is UpdateCheckResult.UpdateAvailable -> it.copy(
+                            updateState = AppUpdateState.Available(result.info)
+                        )
                     }
                 }
-                .onFailure { err ->
-                    val safeMsg = err.message?.take(140) ?: "Gagal memeriksa pembaruan."
-                    _uiState.update { it.copy(updateState = AppUpdateState.Error(safeMsg)) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: Exception) {
+                val msg = if (err is UpdateException) {
+                    err.message ?: appContext.getString(R.string.settings_update_check_failed)
+                } else {
+                    appContext.getString(R.string.settings_update_check_failed)
                 }
+                _uiState.update { it.copy(updateState = AppUpdateState.Error(msg)) }
+            }
         }
     }
 
@@ -266,10 +283,10 @@ class SettingsViewModel(
         val info = available.info
 
         _uiState.update { it.copy(updateState = AppUpdateState.Downloading(info, 0)) }
-        viewModelScope.launch {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             val destination = ApkInstallerHelper.targetApkFile(appContext)
-            runCatching {
-                client.downloadApk(info, destination) { pct ->
+            try {
+                val apkFile = client.downloadApk(info, destination) { pct ->
                     _uiState.update { state ->
                         if (state.updateState is AppUpdateState.Downloading) {
                             state.copy(updateState = AppUpdateState.Downloading(info, pct))
@@ -278,11 +295,43 @@ class SettingsViewModel(
                         }
                     }
                 }
-            }.onSuccess { apkFile ->
                 _uiState.update { it.copy(updateState = AppUpdateState.ReadyToInstall(info, apkFile)) }
-            }.onFailure { err ->
-                val safeMsg = err.message?.take(140) ?: "Gagal mengunduh file APK."
-                _uiState.update { it.copy(updateState = AppUpdateState.Error(safeMsg)) }
+            } catch (e: CancellationException) {
+                _uiState.update { state ->
+                    if (state.updateState is AppUpdateState.Downloading) {
+                        state.copy(updateState = AppUpdateState.Available(info))
+                    } else {
+                        state
+                    }
+                }
+                throw e
+            } catch (err: Exception) {
+                val msg = if (err is UpdateException) {
+                    err.message ?: appContext.getString(R.string.settings_update_download_failed)
+                } else {
+                    appContext.getString(R.string.settings_update_download_failed)
+                }
+                _uiState.update { it.copy(updateState = AppUpdateState.Error(msg)) }
+            } finally {
+                if (downloadJob === currentCoroutineContext()[Job]) {
+                    downloadJob = null
+                }
+            }
+        }
+        downloadJob = job
+        job.start()
+    }
+
+    fun cancelDownload() {
+        val job = downloadJob
+        downloadJob = null
+        job?.cancel()
+        _uiState.update { state ->
+            val current = state.updateState
+            if (current is AppUpdateState.Downloading) {
+                state.copy(updateState = AppUpdateState.Available(current.info))
+            } else {
+                state
             }
         }
     }
@@ -293,15 +342,27 @@ class SettingsViewModel(
     }
 
     fun notifyInstallPermissionNeeded() {
-        _uiState.update {
-            it.copy(
-                statusMessage = "Aktifkan izin \"Izinkan dari sumber ini\", lalu tekan Install lagi."
-            )
+        val msg = "Aktifkan izin \"Izinkan dari sumber ini\", lalu tekan Install lagi."
+        _uiState.update { state ->
+            val current = state.updateState
+            if (current is AppUpdateState.ReadyToInstall) {
+                state.copy(updateState = current.copy(installMessage = msg))
+            } else {
+                state.copy(statusMessage = msg)
+            }
         }
     }
 
     fun notifyInstallError(message: String) {
-        _uiState.update { it.copy(statusMessage = message.take(140)) }
+        val safeMsg = message.take(140)
+        _uiState.update { state ->
+            val current = state.updateState
+            if (current is AppUpdateState.ReadyToInstall) {
+                state.copy(updateState = current.copy(installMessage = safeMsg))
+            } else {
+                state.copy(statusMessage = safeMsg)
+            }
+        }
     }
 
     private companion object {

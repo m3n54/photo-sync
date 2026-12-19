@@ -1,5 +1,10 @@
 package com.m3n54.photosync.data.remote
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -15,6 +20,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 class AppUpdateClientTest {
 
@@ -56,12 +62,20 @@ class AppUpdateClientTest {
         assertFalse(AppUpdateClient.isAllowedDownloadUrl("http://github.com/m3n54/photo-sync/releases/download/v1.1.0/app.apk"))
         assertFalse(AppUpdateClient.isAllowedDownloadUrl("https://evil.example.com/app.apk"))
         assertFalse(AppUpdateClient.isAllowedDownloadUrl("https://github.com.evil.example/app.apk"))
+        assertFalse(AppUpdateClient.isAllowedDownloadUrl("https://github.com:8443/m3n54/photo-sync/releases/download/v1.1.0/app.apk"))
+        assertFalse(AppUpdateClient.isAllowedDownloadUrl("https://user:pass@github.com/m3n54/photo-sync/releases/download/v1.1.0/app.apk"))
+        assertFalse(AppUpdateClient.isAllowedDownloadUrl("https://user@github.com/m3n54/photo-sync/releases/download/v1.1.0/app.apk"))
         assertFalse(AppUpdateClient.isAllowedDownloadUrl("not-a-url"))
+
+        assertTrue(AppUpdateClient.isAllowedDownloadUrl("http://127.0.0.1:8080/app.apk", allowHttpForTest = true))
+        assertTrue(AppUpdateClient.isAllowedDownloadUrl("http://localhost:8080/app.apk", allowHttpForTest = true))
+        assertTrue(AppUpdateClient.isAllowedDownloadUrl("http://[::1]:8080/app.apk", allowHttpForTest = true))
+        assertFalse(AppUpdateClient.isAllowedDownloadUrl("https://evil.example.com/app.apk", allowHttpForTest = true))
     }
 
     @Test
     fun checkLatestReleaseParsesNewerReleaseAndApkAsset() = runTest {
-        val apkUrl = "https://github.com/m3n54/photo-sync/releases/download/v1.1.0/photo-sync-v1.1.0.apk"
+        val apkUrl = server.url("/download/photo-sync-v1.1.0.apk").toString()
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -293,5 +307,150 @@ class AppUpdateClientTest {
         }
         assertTrue(threw)
         assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun downloadApkRejectsRedirectToDisallowedHostWithoutFollowing() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(302)
+                .addHeader("Location", "https://evil.example.com/bad.apk")
+        )
+        val dest = File(tempFolder.root, "updates/update.apk")
+        val client = AppUpdateClient(
+            httpClient = OkHttpClient(),
+            latestReleaseUrl = server.url("/latest").toString(),
+            currentVersionName = "1.0.0",
+            allowHttpForTest = true
+        )
+        val info = AppUpdateInfo(
+            versionTag = "v1.1.0",
+            releaseName = "v1.1.0",
+            changelog = "",
+            htmlUrl = "https://github.com/m3n54/photo-sync/releases/tag/v1.1.0",
+            apkName = "app.apk",
+            apkDownloadUrl = server.url("/download/app.apk").toString(),
+            apkSizeBytes = 100L
+        )
+
+        var threw: Throwable? = null
+        try {
+            client.downloadApk(info, dest)
+        } catch (err: Throwable) {
+            threw = err
+        }
+        assertTrue(threw is UpdateException)
+        assertEquals(1, server.requestCount)
+        assertFalse(dest.exists())
+        assertFalse(File(dest.parentFile, "${dest.name}.part").exists())
+    }
+
+    @Test
+    fun negativeApkSizeIsRejectedInCheckAndDownload() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "tag_name": "v1.1.0",
+                      "draft": false,
+                      "prerelease": false,
+                      "assets": [
+                        {
+                          "name": "photo-sync.apk",
+                          "browser_download_url": "https://github.com/m3n54/photo-sync/releases/download/v1.1.0/photo-sync.apk",
+                          "size": -1,
+                          "content_type": "application/vnd.android.package-archive"
+                        }
+                      ]
+                    }
+                    """.trimIndent()
+                )
+        )
+        val client = AppUpdateClient(
+            httpClient = OkHttpClient(),
+            latestReleaseUrl = server.url("/latest").toString(),
+            currentVersionName = "1.0.0",
+            allowHttpForTest = true
+        )
+
+        var checkThrew: Throwable? = null
+        try {
+            client.checkLatestRelease()
+        } catch (err: Throwable) {
+            checkThrew = err
+        }
+        assertTrue(checkThrew is UpdateException)
+
+        val dest = File(tempFolder.root, "updates/update.apk")
+        val info = AppUpdateInfo(
+            versionTag = "v1.1.0",
+            releaseName = "v1.1.0",
+            changelog = "",
+            htmlUrl = "https://github.com/m3n54/photo-sync/releases/tag/v1.1.0",
+            apkName = "app.apk",
+            apkDownloadUrl = server.url("/download/app.apk").toString(),
+            apkSizeBytes = -1L
+        )
+        var downloadThrew: Throwable? = null
+        try {
+            client.downloadApk(info, dest)
+        } catch (err: Throwable) {
+            downloadThrew = err
+        }
+        assertTrue(downloadThrew is UpdateException)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun cancellingDownloadApkThrowsCancellationAndDeletesPartFile() = runBlocking {
+        val chunk = byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(64 * 1024) { 1 }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(Buffer().write(chunk))
+                .throttleBody(1024L, 500L, TimeUnit.MILLISECONDS)
+        )
+        val dest = File(tempFolder.root, "updates/update.apk")
+        val partFile = File(dest.parentFile, "${dest.name}.part")
+        val firstProgress = CompletableDeferred<Unit>()
+        val client = AppUpdateClient(
+            httpClient = OkHttpClient(),
+            latestReleaseUrl = server.url("/latest").toString(),
+            currentVersionName = "1.0.0",
+            ioDispatcher = Dispatchers.IO,
+            allowHttpForTest = true
+        )
+        val info = AppUpdateInfo(
+            versionTag = "v1.1.0",
+            releaseName = "v1.1.0",
+            changelog = "",
+            htmlUrl = "https://github.com/m3n54/photo-sync/releases/tag/v1.1.0",
+            apkName = "app.apk",
+            apkDownloadUrl = server.url("/download/app.apk").toString(),
+            apkSizeBytes = chunk.size.toLong()
+        )
+
+        var caught: Throwable? = null
+        val job = launch(Dispatchers.IO) {
+            try {
+                client.downloadApk(info, dest) {
+                    firstProgress.complete(Unit)
+                }
+            } catch (e: CancellationException) {
+                caught = e
+                throw e
+            }
+        }
+        firstProgress.await()
+        assertTrue(partFile.exists())
+        job.cancel()
+        job.join()
+
+        assertTrue(job.isCancelled)
+        assertTrue(caught is CancellationException)
+        assertFalse(partFile.exists())
+        assertFalse(dest.exists())
     }
 }

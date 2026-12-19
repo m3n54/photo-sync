@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -60,6 +61,7 @@ fun SettingsScreen(
     onResetHistory: () -> Unit,
     onCheckForUpdates: () -> Unit = {},
     onDownloadUpdate: () -> Unit = {},
+    onCancelDownload: () -> Unit = {},
     onInstallUpdate: (File) -> Unit = {},
     onDismissUpdateDialog: () -> Unit = {}
 ) {
@@ -389,7 +391,12 @@ fun SettingsScreen(
             },
             title = { Text(stringResource(R.string.settings_update_dialog_title, info.versionTag)) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(
                         stringResource(R.string.settings_update_size_label, sizeMb),
                         style = MaterialTheme.typography.bodySmall
@@ -413,6 +420,13 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.secondary
                         )
+                        if (!activeUpdateState.installMessage.isNullOrBlank()) {
+                            Text(
+                                activeUpdateState.installMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                     }
                 }
             },
@@ -431,7 +445,11 @@ fun SettingsScreen(
                 }
             },
             dismissButton = {
-                if (activeUpdateState !is AppUpdateState.Downloading) {
+                if (activeUpdateState is AppUpdateState.Downloading) {
+                    TextButton(onClick = onCancelDownload) {
+                        Text(stringResource(R.string.settings_update_btn_cancel))
+                    }
+                } else {
                     TextButton(onClick = onDismissUpdateDialog) {
                         Text(stringResource(R.string.settings_update_btn_later))
                     }

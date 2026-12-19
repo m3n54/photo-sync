@@ -1,8 +1,10 @@
 package com.m3n54.photosync.data.remote
 
 import com.m3n54.photosync.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -11,12 +13,16 @@ import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
+
+class UpdateException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 @Serializable
 internal data class GitHubReleaseResponse(
@@ -90,6 +96,17 @@ class AppUpdateClient(
     private val checkClient: OkHttpClient by lazy {
         httpClient.newBuilder()
             .callTimeout(CHECK_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    private val downloadClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .callTimeout(DOWNLOAD_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(DOWNLOAD_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
     }
 
@@ -101,18 +118,18 @@ class AppUpdateClient(
             .get()
             .build()
 
-        val release = checkClient.newCall(request).execute().use { response ->
+        val release = executeWithValidatedRedirects(checkClient, request) { response ->
             if (!response.isSuccessful) {
-                throw IOException("Gagal memeriksa update (HTTP ${response.code})")
+                throw UpdateException("Gagal memeriksa update (HTTP ${response.code})")
             }
             val body = response.body?.string().orEmpty()
             if (body.isBlank()) {
-                throw IOException("Respons rilis GitHub kosong")
+                throw UpdateException("Respons rilis GitHub kosong")
             }
             try {
                 json.decodeFromString(GitHubReleaseResponse.serializer(), body)
             } catch (err: Exception) {
-                throw IOException("Format metadata rilis tidak valid", err)
+                throw UpdateException("Format metadata rilis tidak valid", err)
             }
         }
 
@@ -127,14 +144,14 @@ class AppUpdateClient(
         val apkAsset = release.assets.firstOrNull { asset ->
             asset.name.endsWith(".apk", ignoreCase = true) ||
                 asset.contentType.equals(APK_MIME_TYPE, ignoreCase = true)
-        } ?: throw IOException("Rilis ${release.tagName} belum menyertakan file APK")
+        } ?: throw UpdateException("Rilis ${release.tagName} belum menyertakan file APK")
 
         if (!isAllowedDownloadUrl(apkAsset.browserDownloadUrl, allowHttpForTest)) {
-            throw IOException("URL unduhan APK bukan dari host GitHub tepercaya")
+            throw UpdateException("URL unduhan APK bukan dari host GitHub tepercaya")
         }
 
-        if (apkAsset.size > MAX_APK_BYTES) {
-            throw IOException("Ukuran APK melebihi batas aman (200 MB)")
+        if (apkAsset.size < 0L || apkAsset.size > MAX_APK_BYTES) {
+            throw UpdateException("Ukuran APK tidak valid atau melebihi batas aman (200 MB)")
         }
 
         UpdateCheckResult.UpdateAvailable(
@@ -156,14 +173,14 @@ class AppUpdateClient(
         onProgress: (Int) -> Unit = {}
     ): File = withContext(ioDispatcher) {
         if (!isAllowedDownloadUrl(info.apkDownloadUrl, allowHttpForTest)) {
-            throw IOException("URL unduhan APK bukan dari host GitHub tepercaya")
+            throw UpdateException("URL unduhan APK bukan dari host GitHub tepercaya")
         }
-        if (info.apkSizeBytes > MAX_APK_BYTES) {
-            throw IOException("Ukuran APK melebihi batas aman (200 MB)")
+        if (info.apkSizeBytes < 0L || info.apkSizeBytes > MAX_APK_BYTES) {
+            throw UpdateException("Ukuran APK tidak valid atau melebihi batas aman (200 MB)")
         }
 
         val parentDir = destinationFile.parentFile
-            ?: throw IOException("Direktori cache update tidak valid")
+            ?: throw UpdateException("Direktori cache update tidak valid")
         parentDir.mkdirs()
 
         val tempFile = File(parentDir, "${destinationFile.name}.part")
@@ -177,22 +194,22 @@ class AppUpdateClient(
             .build()
 
         try {
-            httpClient.newCall(request).execute().use { response ->
+            executeWithValidatedRedirects(downloadClient, request) { response ->
                 val finalUrl = response.request.url.toString()
                 if (!isAllowedDownloadUrl(finalUrl, allowHttpForTest)) {
-                    throw IOException("Redirect unduhan APK menuju host tidak tepercaya")
+                    throw UpdateException("Redirect unduhan APK menuju host tidak tepercaya")
                 }
                 if (!response.isSuccessful) {
-                    throw IOException("Gagal mengunduh APK (HTTP ${response.code})")
+                    throw UpdateException("Gagal mengunduh APK (HTTP ${response.code})")
                 }
-                val body = response.body ?: throw IOException("File APK kosong")
+                val body = response.body ?: throw UpdateException("File APK kosong")
                 val expectedBytes = when {
                     info.apkSizeBytes > 0L -> info.apkSizeBytes
                     body.contentLength() > 0L -> body.contentLength()
                     else -> -1L
                 }
                 if (expectedBytes > MAX_APK_BYTES) {
-                    throw IOException("Ukuran APK melebihi batas aman (200 MB)")
+                    throw UpdateException("Ukuran APK melebihi batas aman (200 MB)")
                 }
 
                 var downloadedBytes = 0L
@@ -207,7 +224,7 @@ class AppUpdateClient(
                             if (read == -1) break
                             downloadedBytes += read
                             if (downloadedBytes > MAX_APK_BYTES) {
-                                throw IOException("Ukuran APK melebihi batas aman (200 MB)")
+                                throw UpdateException("Ukuran APK melebihi batas aman (200 MB)")
                             }
                             output.write(buffer, 0, read)
                             if (expectedBytes > 0L) {
@@ -225,13 +242,13 @@ class AppUpdateClient(
                 }
 
                 if (downloadedBytes <= 0L) {
-                    throw IOException("File APK yang diunduh kosong")
+                    throw UpdateException("File APK yang diunduh kosong")
                 }
                 if (info.apkSizeBytes > 0L && downloadedBytes != info.apkSizeBytes) {
-                    throw IOException("Ukuran APK tidak sesuai (${downloadedBytes}/${info.apkSizeBytes} byte)")
+                    throw UpdateException("Ukuran APK tidak sesuai (${downloadedBytes}/${info.apkSizeBytes} byte)")
                 }
                 if (!hasZipMagicHeader(tempFile)) {
-                    throw IOException("File yang diunduh bukan APK valid")
+                    throw UpdateException("File yang diunduh bukan APK valid")
                 }
                 if (!tempFile.renameTo(destinationFile)) {
                     tempFile.copyTo(destinationFile, overwrite = true)
@@ -240,10 +257,69 @@ class AppUpdateClient(
                 if (lastReportedPct < 100) onProgress(100)
                 destinationFile
             }
+        } catch (e: CancellationException) {
+            tempFile.delete()
+            destinationFile.delete()
+            throw e
         } catch (err: Exception) {
             tempFile.delete()
             destinationFile.delete()
+            coroutineContext.ensureActive()
             throw err
+        }
+    }
+
+    private suspend fun <T> executeWithValidatedRedirects(
+        client: OkHttpClient,
+        initialRequest: Request,
+        maxHops: Int = MAX_REDIRECT_HOPS,
+        block: (Response) -> T
+    ): T {
+        var currentRequest = initialRequest
+        var hops = 0
+        while (true) {
+            coroutineContext.ensureActive()
+            val call = client.newCall(currentRequest)
+            val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    call.cancel()
+                }
+            }
+            try {
+                val response = call.execute()
+                if (response.code in REDIRECT_STATUS_CODES) {
+                    val location = response.header("Location")?.trim()
+                    val resolved = if (!location.isNullOrEmpty()) {
+                        response.request.url.resolve(location)
+                    } else {
+                        null
+                    }
+                    response.close()
+                    if (resolved == null) {
+                        throw UpdateException("URL redirect unduhan APK tidak valid")
+                    }
+                    if (hops >= maxHops) {
+                        throw UpdateException("Terlalu banyak redirect saat mengunduh APK")
+                    }
+                    val nextUrl = resolved.toString()
+                    if (!isAllowedDownloadUrl(nextUrl, allowHttpForTest)) {
+                        throw UpdateException("Redirect unduhan APK menuju host tidak tepercaya")
+                    }
+                    hops++
+                    currentRequest = Request.Builder()
+                        .url(resolved)
+                        .headers(currentRequest.headers)
+                        .get()
+                        .build()
+                } else {
+                    return response.use(block)
+                }
+            } catch (err: IOException) {
+                coroutineContext.ensureActive()
+                throw err
+            } finally {
+                handle?.dispose()
+            }
         }
     }
 
@@ -263,8 +339,13 @@ class AppUpdateClient(
             "https://api.github.com/repos/m3n54/photo-sync/releases/latest"
         const val MAX_APK_BYTES = 200L * 1024L * 1024L
         private const val CHECK_CALL_TIMEOUT_SECONDS = 15L
+        private const val DOWNLOAD_CALL_TIMEOUT_SECONDS = 300L
+        private const val DOWNLOAD_READ_TIMEOUT_SECONDS = 60L
+        private const val MAX_REDIRECT_HOPS = 5
         private const val DOWNLOAD_BUFFER_BYTES = 32 * 1024
         private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
+
+        private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
 
         private val ALLOWED_GITHUB_HOSTS = setOf(
             "github.com",
@@ -273,12 +354,19 @@ class AppUpdateClient(
             "release-assets.githubusercontent.com"
         )
 
+        private val LOOPBACK_HOSTS = setOf("127.0.0.1", "localhost", "::1")
+
         fun isAllowedDownloadUrl(url: String, allowHttpForTest: Boolean = false): Boolean {
             val parsed = url.toHttpUrlOrNull() ?: return false
+            val host = parsed.host.lowercase(Locale.ROOT)
             if (allowHttpForTest) {
-                return parsed.scheme == "https" || parsed.scheme == "http"
+                return (parsed.scheme == "https" || parsed.scheme == "http") && host in LOOPBACK_HOSTS
             }
-            return parsed.scheme == "https" && parsed.host.lowercase() in ALLOWED_GITHUB_HOSTS
+            return parsed.scheme == "https" &&
+                parsed.port == 443 &&
+                parsed.username.isEmpty() &&
+                parsed.password.isEmpty() &&
+                host in ALLOWED_GITHUB_HOSTS
         }
     }
 }

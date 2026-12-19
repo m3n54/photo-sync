@@ -14,7 +14,10 @@ jobs:
 
     steps:
       - name: Checkout repository
+        # TODO(ci-security): pin action tags to full 40-char commit SHAs before first production release
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Validate tag format and derive version
         id: version
@@ -28,12 +31,23 @@ jobs:
           MAJOR="${BASH_REMATCH[1]}"
           MINOR="${BASH_REMATCH[2]}"
           PATCH="${BASH_REMATCH[3]}"
-          if (( MINOR >= 100 || PATCH >= 100 )); then
+          MAJOR_NUM=$((10#$MAJOR))
+          MINOR_NUM=$((10#$MINOR))
+          PATCH_NUM=$((10#$PATCH))
+          if (( MINOR_NUM >= 100 || PATCH_NUM >= 100 )); then
             echo "MINOR and PATCH must be < 100 for deterministic versionCode formula" >&2
             exit 1
           fi
-          VERSION_NAME="${MAJOR}.${MINOR}.${PATCH}"
-          VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+          if (( MAJOR_NUM > 214748 )); then
+            echo "MAJOR must be <= 214748 to avoid 32-bit versionCode overflow" >&2
+            exit 1
+          fi
+          VERSION_NAME="${MAJOR_NUM}.${MINOR_NUM}.${PATCH_NUM}"
+          VERSION_CODE=$(( MAJOR_NUM * 10000 + MINOR_NUM * 100 + PATCH_NUM ))
+          if (( VERSION_CODE < 1 )); then
+            echo "Computed versionCode must be >= 1" >&2
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
@@ -55,23 +69,27 @@ jobs:
           done
 
       - name: Set up JDK 17
+        # TODO(ci-security): pin action tags to full 40-char commit SHAs before first production release
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Setup Gradle
+        # TODO(ci-security): pin action tags to full 40-char commit SHAs before first production release
         uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
 
       - name: Decode release keystore
         shell: bash
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
         run: |
-          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.jks"
-
-      - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
+          umask 077
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "${RUNNER_TEMP}/release.jks"
+          chmod 600 "${RUNNER_TEMP}/release.jks"
 
       - name: Build signed release APK
         env:
@@ -92,10 +110,12 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk "photo-sync-${{ steps.version.outputs.tag }}.apk"
 
       - name: Create GitHub Release and upload APK
+        # TODO(ci-security): pin action tags to full 40-char commit SHAs before first production release
         uses: softprops/action-gh-release@v2
         with:
           files: photo-sync-${{ steps.version.outputs.tag }}.apk
           generate_release_notes: true
+          fail_on_unmatched_files: true
 
       - name: Clean up decoded keystore
         if: always()
