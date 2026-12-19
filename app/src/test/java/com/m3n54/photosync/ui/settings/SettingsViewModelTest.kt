@@ -684,4 +684,112 @@ class SettingsViewModelTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun cancelThenImmediateRetryDoesNotLetStaleJobClobberActiveDownload() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val chunk = byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(64 * 1024) { 1 }
+            val apkUrl = server.url("/download/retry.apk").toString()
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(
+                        """
+                        {
+                          "tag_name": "v9.3.0",
+                          "name": "Photo Sync v9.3.0",
+                          "body": "Retry test",
+                          "html_url": "https://github.com/m3n54/photo-sync/releases/tag/v9.3.0",
+                          "draft": false,
+                          "prerelease": false,
+                          "assets": [
+                            {
+                              "name": "retry.apk",
+                              "browser_download_url": "$apkUrl",
+                              "size": ${chunk.size},
+                              "content_type": "application/vnd.android.package-archive"
+                            }
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+            )
+            // First attempt stalls so cancellation hits mid-flight
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(chunk))
+                    .throttleBody(1024L, 500L, TimeUnit.MILLISECONDS)
+            )
+            // Second attempt also stalls so we can observe it stays Downloading
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(Buffer().write(chunk))
+                    .throttleBody(1024L, 500L, TimeUnit.MILLISECONDS)
+            )
+
+            val firstStarted = CompletableDeferred<Unit>()
+            val secondStarted = CompletableDeferred<Unit>()
+            var attempt = 0
+            val trackingClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    if (chain.request().url.encodedPath == "/download/retry.apk") {
+                        attempt += 1
+                        if (attempt == 1) firstStarted.complete(Unit)
+                        else secondStarted.complete(Unit)
+                    }
+                    chain.proceed(chain.request())
+                }
+                .build()
+            val updateClient = AppUpdateClient(
+                httpClient = trackingClient,
+                latestReleaseUrl = server.url("/latest").toString(),
+                currentVersionName = "1.0.0",
+                ioDispatcher = Dispatchers.IO,
+                allowHttpForTest = true
+            )
+            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
+            try {
+                val vm = SettingsViewModel(
+                    appContext = app,
+                    authManager = auth,
+                    authStore = store,
+                    syncItemDao = db.syncItemDao(),
+                    folderAlbumDao = db.folderAlbumDao(),
+                    prefsStore = SyncPreferencesStore.getInstance(app),
+                    mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                    progressBus = BackupProgressBus,
+                    appUpdateClient = updateClient,
+                    ioDispatcher = dispatcher
+                )
+
+                vm.checkForUpdates()
+                withTimeout(5_000L) {
+                    vm.uiState.first { it.updateState is AppUpdateState.Available }
+                }
+
+                vm.downloadUpdate()
+                withTimeout(5_000L) { firstStarted.await() }
+                assertTrue(vm.uiState.value.updateState is AppUpdateState.Downloading)
+
+                // Cancel job1 and immediately launch job2
+                vm.cancelDownload()
+                vm.downloadUpdate()
+                withTimeout(5_000L) { secondStarted.await() }
+
+                // Give job1 a brief moment to unwind and confirm job2 stays Downloading
+                kotlinx.coroutines.delay(150L)
+                assertTrue(vm.uiState.value.updateState is AppUpdateState.Downloading)
+                vm.cancelDownload()
+            } finally {
+                auth.dispose()
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
 }

@@ -284,36 +284,56 @@ class SettingsViewModel(
 
         _uiState.update { it.copy(updateState = AppUpdateState.Downloading(info, 0)) }
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val selfJob = currentCoroutineContext()[Job]
             val destination = ApkInstallerHelper.targetApkFile(appContext)
             try {
                 val apkFile = client.downloadApk(info, destination) { pct ->
+                    if (downloadJob !== selfJob) return@downloadApk
                     _uiState.update { state ->
-                        if (state.updateState is AppUpdateState.Downloading) {
+                        if (downloadJob === selfJob && state.updateState is AppUpdateState.Downloading) {
                             state.copy(updateState = AppUpdateState.Downloading(info, pct))
                         } else {
                             state
                         }
                     }
                 }
-                _uiState.update { it.copy(updateState = AppUpdateState.ReadyToInstall(info, apkFile)) }
+                if (downloadJob === selfJob) {
+                    _uiState.update { state ->
+                        if (downloadJob === selfJob) {
+                            state.copy(updateState = AppUpdateState.ReadyToInstall(info, apkFile))
+                        } else {
+                            state
+                        }
+                    }
+                }
             } catch (e: CancellationException) {
-                _uiState.update { state ->
-                    if (state.updateState is AppUpdateState.Downloading) {
-                        state.copy(updateState = AppUpdateState.Available(info))
-                    } else {
-                        state
+                if (downloadJob === selfJob) {
+                    _uiState.update { state ->
+                        if (downloadJob === selfJob && state.updateState is AppUpdateState.Downloading) {
+                            state.copy(updateState = AppUpdateState.Available(info))
+                        } else {
+                            state
+                        }
                     }
                 }
                 throw e
             } catch (err: Exception) {
-                val msg = if (err is UpdateException) {
-                    err.message ?: appContext.getString(R.string.settings_update_download_failed)
-                } else {
-                    appContext.getString(R.string.settings_update_download_failed)
+                if (downloadJob === selfJob) {
+                    val msg = if (err is UpdateException) {
+                        err.message ?: appContext.getString(R.string.settings_update_download_failed)
+                    } else {
+                        appContext.getString(R.string.settings_update_download_failed)
+                    }
+                    _uiState.update { state ->
+                        if (downloadJob === selfJob) {
+                            state.copy(updateState = AppUpdateState.Error(msg))
+                        } else {
+                            state
+                        }
+                    }
                 }
-                _uiState.update { it.copy(updateState = AppUpdateState.Error(msg)) }
             } finally {
-                if (downloadJob === currentCoroutineContext()[Job]) {
+                if (downloadJob === selfJob) {
                     downloadJob = null
                 }
             }

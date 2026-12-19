@@ -38,8 +38,8 @@ jobs:
             echo "MINOR and PATCH must be < 100 for deterministic versionCode formula" >&2
             exit 1
           fi
-          if (( MAJOR_NUM > 214748 )); then
-            echo "MAJOR must be <= 214748 to avoid 32-bit versionCode overflow" >&2
+          if (( MAJOR_NUM > 214747 )); then
+            echo "MAJOR must be <= 214747 to avoid 32-bit versionCode overflow" >&2
             exit 1
           fi
           VERSION_NAME="${MAJOR_NUM}.${MINOR_NUM}.${PATCH_NUM}"
