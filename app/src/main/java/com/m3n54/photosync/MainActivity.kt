@@ -27,6 +27,7 @@ import com.m3n54.photosync.data.media.LocalMediaItem
 import com.m3n54.photosync.data.media.MediaDeleteHelper
 import com.m3n54.photosync.data.media.MediaPermissionsHelper
 import com.m3n54.photosync.data.media.RecoverableDeleteItem
+import com.m3n54.photosync.data.update.ApkInstallerHelper
 import com.m3n54.photosync.service.BackupForegroundService
 import com.m3n54.photosync.ui.gallery.GalleryScreen
 import com.m3n54.photosync.ui.gallery.GalleryViewModel
@@ -255,7 +256,26 @@ class MainActivity : ComponentActivity() {
                             onRunAutoBackupNow = settingsVm::runAutoBackupNow,
                             onToggleMonitorAllFolders = settingsVm::setMonitorAllFolders,
                             onToggleMonitoredFolder = settingsVm::toggleMonitoredFolder,
-                            onResetHistory = settingsVm::resetSyncHistory
+                            onResetHistory = settingsVm::resetSyncHistory,
+                            onCheckForUpdates = settingsVm::checkForUpdates,
+                            onDownloadUpdate = settingsVm::downloadUpdate,
+                            onInstallUpdate = { apkFile ->
+                                if (!ApkInstallerHelper.canRequestPackageInstalls(this@MainActivity)) {
+                                    settingsVm.notifyInstallPermissionNeeded()
+                                    runCatching {
+                                        startActivity(ApkInstallerHelper.createUnknownSourcesSettingsIntent(this@MainActivity))
+                                    }.onFailure {
+                                        settingsVm.notifyInstallError(getString(R.string.settings_update_install_error))
+                                    }
+                                } else {
+                                    runCatching {
+                                        startActivity(ApkInstallerHelper.createInstallIntent(this@MainActivity, apkFile))
+                                    }.onFailure {
+                                        settingsVm.notifyInstallError(getString(R.string.settings_update_install_error))
+                                    }
+                                }
+                            },
+                            onDismissUpdateDialog = settingsVm::dismissUpdateDialog
                         )
                     }
                 }
