@@ -213,6 +213,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onFreeUpSpace = triggerFreeUp,
                             onDismissBackupSummary = galleryVm::dismissBackupSummary,
+                            onSetGridColumns = galleryVm::setGalleryGridColumns,
                             onOpenSettings = { navController.navigate(SettingsRoute) }
                         )
                     }

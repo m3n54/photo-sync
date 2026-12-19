@@ -1,5 +1,7 @@
 package com.m3n54.photosync.ui.gallery
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,10 +23,12 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -32,6 +36,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -44,7 +50,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -61,6 +71,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.request.videoFrameMillis
 import com.m3n54.photosync.R
+import com.m3n54.photosync.data.local.SyncSettings
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.media.LocalMediaItem
 import java.util.Locale
@@ -81,9 +92,30 @@ fun GalleryScreen(
     onStopBackup: () -> Unit = {},
     onFreeUpSpace: (List<LocalMediaItem>) -> Unit,
     onDismissBackupSummary: () -> Unit = {},
+    onSetGridColumns: (Int) -> Unit = {},
     onOpenSettings: () -> Unit
 ) {
     var showFreeUpDialog by remember { mutableStateOf(false) }
+    var showGridMenu by remember { mutableStateOf(false) }
+    var pinchPreviewTarget by remember { mutableFloatStateOf(1f) }
+    val pinchPreviewScale by animateFloatAsState(
+        targetValue = pinchPreviewTarget,
+        animationSpec = tween(durationMillis = 120),
+        label = "grid_pinch_preview_scale"
+    )
+    val gridState = rememberLazyGridState()
+    var previousColumns by remember { mutableIntStateOf(uiState.gridColumns) }
+    val tileMetrics = remember(uiState.gridColumns) {
+        GridTileMetrics.forColumns(uiState.gridColumns)
+    }
+
+    LaunchedEffect(uiState.gridColumns) {
+        if (uiState.gridColumns != previousColumns) {
+            val anchorIndex = gridState.firstVisibleItemIndex
+            previousColumns = uiState.gridColumns
+            gridState.scrollToItem(anchorIndex)
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -93,6 +125,38 @@ fun GalleryScreen(
                     if (uiState.selectedIds.isNotEmpty()) {
                         TextButton(onClick = onClearSelection) {
                             Text(stringResource(R.string.action_cancel_count, uiState.selectedIds.size))
+                        }
+                    } else {
+                        Box {
+                            IconButton(onClick = { showGridMenu = true }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_grid_view),
+                                    contentDescription = stringResource(R.string.action_grid_size)
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showGridMenu,
+                                onDismissRequest = { showGridMenu = false }
+                            ) {
+                                (SyncSettings.MIN_GRID_COLUMNS..SyncSettings.MAX_GRID_COLUMNS).forEach { cols ->
+                                    val isSelected = uiState.gridColumns == cols
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.grid_columns_option, cols)) },
+                                        trailingIcon = if (isSelected) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Default.Check,
+                                                    contentDescription = null
+                                                )
+                                            }
+                                        } else null,
+                                        onClick = {
+                                            showGridMenu = false
+                                            onSetGridColumns(cols)
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
                     IconButton(onClick = onOpenSettings) {
@@ -305,11 +369,26 @@ fun GalleryScreen(
             }
 
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(108.dp),
-                contentPadding = PaddingValues(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.weight(1f)
+                state = gridState,
+                columns = GridCells.Fixed(uiState.gridColumns),
+                contentPadding = PaddingValues(tileMetrics.spacing),
+                horizontalArrangement = Arrangement.spacedBy(tileMetrics.spacing),
+                verticalArrangement = Arrangement.spacedBy(tileMetrics.spacing),
+                modifier = Modifier
+                    .weight(1f)
+                    .galleryPinchToResizeGrid(
+                        currentColumns = uiState.gridColumns,
+                        onColumnsChanged = { nextCols ->
+                            onSetGridColumns(nextCols)
+                        },
+                        onPreviewScaleChanged = { scale ->
+                            pinchPreviewTarget = scale
+                        }
+                    )
+                    .graphicsLayer {
+                        scaleX = pinchPreviewScale
+                        scaleY = pinchPreviewScale
+                    }
             ) {
                 uiState.groupedSections.forEach { section ->
                     item(
@@ -332,6 +411,8 @@ fun GalleryScreen(
                         MediaGridTile(
                             entry = entry,
                             isSelected = isSelected,
+                            metrics = tileMetrics,
+                            modifier = Modifier.animateItem(),
                             onClick = {
                                 if (uiState.selectedIds.isNotEmpty()) onToggleSelect(entry.media.mediaStoreId)
                                 else onOpenViewer(entry.media)
@@ -372,6 +453,8 @@ fun GalleryScreen(
 private fun MediaGridTile(
     entry: MediaItemWithStatus,
     isSelected: Boolean,
+    metrics: GridTileMetrics,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -383,13 +466,14 @@ private fun MediaGridTile(
             .crossfade(true)
             .build()
     }
+    val shape = RoundedCornerShape(metrics.cornerRadius)
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(shape)
             .then(
-                if (isSelected) Modifier.border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(6.dp))
+                if (isSelected) Modifier.border(metrics.selectionBorder, MaterialTheme.colorScheme.primary, shape)
                 else Modifier
             )
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
@@ -405,21 +489,21 @@ private fun MediaGridTile(
                 painter = painterResource(R.drawable.ic_play_circle),
                 contentDescription = stringResource(R.string.label_video),
                 tint = Color.White,
-                modifier = Modifier.align(Alignment.Center).size(32.dp)
+                modifier = Modifier.align(Alignment.Center).size(metrics.playIconSize)
             )
         }
         when (entry.status) {
             SyncStatus.UPLOADING -> Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(4.dp)
+                    .padding(metrics.statusBadgePadding)
                     .background(Color.Black.copy(alpha = 0.6f), CircleShape)
                     .padding(2.dp)
             ) {
                 CircularProgressIndicator(
                     strokeWidth = 2.dp,
                     color = Color.White,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size(metrics.spinnerSize)
                 )
             }
             SyncStatus.SYNCED -> Icon(
@@ -428,9 +512,9 @@ private fun MediaGridTile(
                 tint = Color(0xFF10B981),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(4.dp)
+                    .padding(metrics.statusBadgePadding)
                     .background(Color.Black.copy(alpha = 0.5f), CircleShape)
-                    .size(18.dp)
+                    .size(metrics.statusBadgeSize)
             )
             SyncStatus.FAILED -> Icon(
                 painter = painterResource(R.drawable.ic_error),
@@ -438,9 +522,9 @@ private fun MediaGridTile(
                 tint = Color(0xFFEF4444),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(4.dp)
+                    .padding(metrics.statusBadgePadding)
                     .background(Color.Black.copy(alpha = 0.5f), CircleShape)
-                    .size(18.dp)
+                    .size(metrics.statusBadgeSize)
             )
             else -> Unit
         }
