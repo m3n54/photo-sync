@@ -17,7 +17,41 @@ val localProps = Properties().apply {
     if (file.exists()) file.inputStream().use(::load)
 }
 
-val googleClientId = localProps.getProperty("GOOGLE_CLIENT_ID", "").trim()
+val googleClientId = (
+    localProps.getProperty("GOOGLE_CLIENT_ID")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("GOOGLE_CLIENT_ID")
+        ?: ""
+    ).trim()
+
+val releaseVersionName = (findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0.0"
+val releaseVersionCode = (findProperty("versionCode") as String?)?.trim()?.toIntOrNull() ?: 1
+
+val releaseKeystorePath = (
+    localProps.getProperty("RELEASE_KEYSTORE_PATH")
+        ?: System.getenv("RELEASE_KEYSTORE_PATH")
+        ?: ""
+    ).trim()
+val releaseKeystorePassword = (
+    localProps.getProperty("RELEASE_KEYSTORE_PASSWORD")
+        ?: System.getenv("RELEASE_KEYSTORE_PASSWORD")
+        ?: ""
+    )
+val releaseKeyAlias = (
+    localProps.getProperty("RELEASE_KEY_ALIAS")
+        ?: System.getenv("RELEASE_KEY_ALIAS")
+        ?: ""
+    )
+val releaseKeyPassword = (
+    localProps.getProperty("RELEASE_KEY_PASSWORD")
+        ?: System.getenv("RELEASE_KEY_PASSWORD")
+        ?: ""
+    )
+val hasReleaseSigning = releaseKeystorePath.isNotEmpty() &&
+    file(releaseKeystorePath).exists() &&
+    releaseKeystorePassword.isNotEmpty() &&
+    releaseKeyAlias.isNotEmpty() &&
+    releaseKeyPassword.isNotEmpty()
+
 val clientIdPrefix = googleClientId.substringBefore(".apps.googleusercontent.com", "").trim()
 val oauthRedirectScheme = if (clientIdPrefix.isNotBlank() && googleClientId.endsWith(".apps.googleusercontent.com")) {
     "com.googleusercontent.apps.$clientIdPrefix"
@@ -33,8 +67,8 @@ android {
         applicationId = "com.m3n54.photosync"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = releaseVersionCode
+        versionName = releaseVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["appAuthRedirectScheme"] = oauthRedirectScheme
@@ -43,10 +77,24 @@ android {
         buildConfigField("String", "OAUTH_REDIRECT_SCHEME", "\"$oauthRedirectScheme\"")
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
