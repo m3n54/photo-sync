@@ -132,6 +132,14 @@ object GalleryStateMapper {
             )
         )
     }
+
+    fun selectFreeUpTargets(
+        eligibleItems: List<LocalMediaItem>,
+        selectedIds: Set<Long>
+    ): List<LocalMediaItem> {
+        if (selectedIds.isEmpty()) return eligibleItems
+        return eligibleItems.filter { it.mediaStoreId in selectedIds }
+    }
 }
 
 class GalleryViewModel(
@@ -235,6 +243,8 @@ class GalleryViewModel(
 
     fun markLocalDeleted(ids: List<Long>) {
         if (ids.isEmpty()) return
+        val deletedSet = ids.toSet()
+        selectedIds.value = selectedIds.value - deletedSet
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 syncItemDao.updateStatusForIds(ids, SyncStatus.LOCAL_DELETED, System.currentTimeMillis())

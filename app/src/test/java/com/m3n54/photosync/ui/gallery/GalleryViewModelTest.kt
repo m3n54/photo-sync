@@ -251,4 +251,60 @@ class GalleryViewModelTest {
             db.close()
         }
     }
+
+    @Test
+    fun selectFreeUpTargetsFiltersBySelectionAndFallsBackToAllWhenEmpty() {
+        val item1 = sampleItem(1L, "Camera", 1000L)
+        val item2 = sampleItem(2L, "Camera", 2000L)
+        val item3 = sampleItem(3L, "Camera", 3000L)
+        val eligible = listOf(item1, item2, item3)
+
+        assertEquals(eligible, GalleryStateMapper.selectFreeUpTargets(eligible, emptySet()))
+        assertEquals(listOf(item1, item3), GalleryStateMapper.selectFreeUpTargets(eligible, setOf(1L, 3L)))
+        assertEquals(listOf(item2), GalleryStateMapper.selectFreeUpTargets(eligible, setOf(2L, 99L)))
+        assertTrue(GalleryStateMapper.selectFreeUpTargets(eligible, setOf(99L, 100L)).isEmpty())
+    }
+
+    @Test
+    fun markLocalDeletedRemovesDeletedIdsFromSelectionOnly() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val item1 = sampleItem(10L, "Camera", 1024L)
+        val item2 = sampleItem(20L, "Camera", 2048L)
+        registerFakeMediaProvider(listOf(item1, item2))
+        val db = Room.inMemoryDatabaseBuilder(app, SyncDatabase::class.java).allowMainThreadQueries().build()
+        try {
+            db.syncItemDao().upsertAll(
+                listOf(
+                    SyncedItemEntity(10L, item1.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.SYNCED, "g1", "a1", null, 1L),
+                    SyncedItemEntity(20L, item2.fingerprint, "Camera", "image/jpeg", 2048L, SyncStatus.SYNCED, "g2", "a1", null, 1L)
+                )
+            )
+            val mediaRepo = MediaStoreRepository(app.contentResolver)
+            val cacheRepo = MediaCacheRepository(mediaRepo)
+            val vm = GalleryViewModel(
+                savedStateHandle = SavedStateHandle(),
+                syncItemDao = db.syncItemDao(),
+                mediaCacheRepo = cacheRepo,
+                mediaRepo = mediaRepo,
+                prefsStore = SyncPreferencesStore.getInstance(app),
+                contentResolver = app.contentResolver
+            )
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                vm.uiState.collect {}
+            }
+
+            vm.refreshGallery()
+            vm.uiState.first { it.items.size == 2 }
+
+            vm.toggleSelection(10L)
+            vm.toggleSelection(20L)
+            assertEquals(setOf(10L, 20L), vm.uiState.first { it.selectedIds == setOf(10L, 20L) }.selectedIds)
+
+            vm.markLocalDeleted(listOf(10L))
+            val updated = vm.uiState.first { it.selectedIds == setOf(20L) }
+            assertEquals(setOf(20L), updated.selectedIds)
+        } finally {
+            db.close()
+        }
+    }
 }

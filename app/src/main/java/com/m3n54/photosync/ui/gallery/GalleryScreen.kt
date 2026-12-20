@@ -79,6 +79,13 @@ import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.media.LocalMediaItem
 import java.util.Locale
 
+private data class FreeUpDialogState(
+    val items: List<LocalMediaItem>,
+    val bytes: Long,
+    val fromSelection: Boolean,
+    val skippedSelectedCount: Int
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GalleryScreen(
@@ -98,7 +105,7 @@ fun GalleryScreen(
     onSetGridColumns: (Int) -> Unit = {},
     onOpenSettings: () -> Unit
 ) {
-    var showFreeUpDialog by remember { mutableStateOf(false) }
+    var pendingFreeUpDialog by remember { mutableStateOf<FreeUpDialogState?>(null) }
     var showGridMenu by remember { mutableStateOf(false) }
     var pinchPreviewTarget by remember { mutableFloatStateOf(1f) }
     val pinchPreviewScale by animateFloatAsState(
@@ -338,6 +345,12 @@ fun GalleryScreen(
                 uiState.selectedIds.filter { it in eligibleIds }
             }
             val pendingIds = if (uiState.selectedIds.isNotEmpty()) selectedPendingIds else uiState.pendingBackupIds
+            val freeUpTargets = remember(uiState.freeUpEligibleItems, uiState.selectedIds) {
+                GalleryStateMapper.selectFreeUpTargets(uiState.freeUpEligibleItems, uiState.selectedIds)
+            }
+            val freeUpBytes = remember(freeUpTargets, uiState.freeUpBytes, uiState.selectedIds) {
+                if (uiState.selectedIds.isNotEmpty()) freeUpTargets.sumOf { it.sizeBytes } else uiState.freeUpBytes
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
@@ -363,8 +376,15 @@ fun GalleryScreen(
                 }
 
                 OutlinedButton(
-                    onClick = { showFreeUpDialog = true },
-                    enabled = uiState.freeUpEligibleItems.isNotEmpty() && !progress.isRunning
+                    onClick = {
+                        pendingFreeUpDialog = FreeUpDialogState(
+                            items = freeUpTargets,
+                            bytes = freeUpBytes,
+                            fromSelection = uiState.selectedIds.isNotEmpty(),
+                            skippedSelectedCount = (uiState.selectedIds.size - freeUpTargets.size).coerceAtLeast(0)
+                        )
+                    },
+                    enabled = freeUpTargets.isNotEmpty() && !progress.isRunning
                 ) {
                     Icon(
                         painterResource(R.drawable.ic_delete_sweep),
@@ -372,7 +392,7 @@ fun GalleryScreen(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.action_free_up_count, uiState.freeUpEligibleItems.size))
+                    Text(stringResource(R.string.action_free_up_count, freeUpTargets.size))
                 }
             }
 
@@ -434,22 +454,41 @@ fun GalleryScreen(
         }
     }
 
-    if (showFreeUpDialog) {
-        val mb = String.format(Locale.US, "%.1f", uiState.freeUpBytes / (1024.0 * 1024.0))
+    pendingFreeUpDialog?.let { dialog ->
+        val mb = String.format(Locale.US, "%.1f", dialog.bytes / (1024.0 * 1024.0))
+        val message = when {
+            dialog.fromSelection && dialog.skippedSelectedCount > 0 -> stringResource(
+                R.string.free_up_dialog_message_selected_skipped,
+                dialog.items.size,
+                mb,
+                dialog.skippedSelectedCount
+            )
+            dialog.fromSelection -> stringResource(
+                R.string.free_up_dialog_message_selected,
+                dialog.items.size,
+                mb
+            )
+            else -> stringResource(
+                R.string.free_up_dialog_message,
+                dialog.items.size,
+                mb
+            )
+        }
         AlertDialog(
-            onDismissRequest = { showFreeUpDialog = false },
+            onDismissRequest = { pendingFreeUpDialog = null },
             title = { Text(stringResource(R.string.free_up_dialog_title)) },
-            text = { Text(stringResource(R.string.free_up_dialog_message, uiState.freeUpEligibleItems.size, mb)) },
+            text = { Text(message) },
             confirmButton = {
                 Button(onClick = {
-                    showFreeUpDialog = false
-                    onFreeUpSpace(uiState.freeUpEligibleItems)
+                    val itemsToDelete = dialog.items
+                    pendingFreeUpDialog = null
+                    onFreeUpSpace(itemsToDelete)
                 }) {
                     Text(stringResource(R.string.action_continue))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showFreeUpDialog = false }) {
+                TextButton(onClick = { pendingFreeUpDialog = null }) {
                     Text(stringResource(R.string.action_cancel))
                 }
             }
