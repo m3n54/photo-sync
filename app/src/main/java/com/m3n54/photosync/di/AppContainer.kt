@@ -8,6 +8,7 @@ import androidx.lifecycle.viewmodel.CreationExtras
 import androidx.work.ListenableWorker
 import androidx.work.WorkerFactory
 import androidx.work.WorkerParameters
+import com.m3n54.photosync.auth.AuthStore
 import com.m3n54.photosync.auth.EncryptedAuthStore
 import com.m3n54.photosync.auth.GoogleAuthManager
 import com.m3n54.photosync.data.local.SyncDatabase
@@ -16,6 +17,8 @@ import com.m3n54.photosync.data.media.MediaCacheRepository
 import com.m3n54.photosync.data.media.MediaStoreRepository
 import com.m3n54.photosync.data.remote.AppUpdateClient
 import com.m3n54.photosync.data.remote.PhotosApiClient
+import com.m3n54.photosync.data.update.ApkInstallerHelper
+import com.m3n54.photosync.service.AccountDataCleaner
 import com.m3n54.photosync.service.AutoBackupWorker
 import com.m3n54.photosync.service.BackupProgressBus
 import com.m3n54.photosync.service.SyncRunCoordinator
@@ -37,12 +40,21 @@ class AppContainer(context: Context) {
 
     val database: SyncDatabase by lazy { SyncDatabase.getInstance(appContext) }
     val prefsStore: SyncPreferencesStore by lazy { SyncPreferencesStore.getInstance(appContext) }
-    val authStore: EncryptedAuthStore by lazy { EncryptedAuthStore(appContext) }
+    val authStore: AuthStore by lazy { EncryptedAuthStore(appContext) }
     val authManager: GoogleAuthManager by lazy { GoogleAuthManager(appContext, authStore, httpClient) }
     val mediaRepo: MediaStoreRepository by lazy { MediaStoreRepository(appContext.contentResolver) }
     val mediaCacheRepo: MediaCacheRepository by lazy { MediaCacheRepository(mediaRepo) }
     val apiClient: PhotosApiClient by lazy { PhotosApiClient(httpClient, appContext.contentResolver) }
     val appUpdateClient: AppUpdateClient by lazy { AppUpdateClient(httpClient = httpClient) }
+
+    val accountDataCleaner: AccountDataCleaner by lazy {
+        AccountDataCleaner(
+            appContext = appContext,
+            authStore = authStore,
+            database = database,
+            progressBus = BackupProgressBus
+        )
+    }
 
     val syncRunCoordinator: SyncRunCoordinator by lazy {
         SyncRunCoordinator(
@@ -64,7 +76,9 @@ class AppContainer(context: Context) {
                     mediaCacheRepo = mediaCacheRepo,
                     mediaRepo = mediaRepo,
                     prefsStore = prefsStore,
-                    contentResolver = appContext.contentResolver
+                    contentResolver = appContext.contentResolver,
+                    authEpochProvider = authManager::currentEpoch,
+                    onBeforeReadDb = accountDataCleaner::awaitStartupClean
                 ) as T
 
                 modelClass.isAssignableFrom(SettingsViewModel::class.java) -> SettingsViewModel(
@@ -76,7 +90,11 @@ class AppContainer(context: Context) {
                     prefsStore = prefsStore,
                     mediaCacheRepo = mediaCacheRepo,
                     progressBus = BackupProgressBus,
-                    appUpdateClient = appUpdateClient
+                    appUpdateClient = appUpdateClient,
+                    accountDataCleaner = accountDataCleaner,
+                    verifyDownloadedApk = { apkFile ->
+                        ApkInstallerHelper.verifyDownloadedApk(appContext, apkFile)
+                    }
                 ) as T
 
                 else -> throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
@@ -98,7 +116,8 @@ class AppContainer(context: Context) {
                     syncItemDao = database.syncItemDao(),
                     prefsStore = prefsStore,
                     mediaCacheRepo = mediaCacheRepo,
-                    syncRunCoordinator = syncRunCoordinator
+                    syncRunCoordinator = syncRunCoordinator,
+                    onBeforeReadDb = accountDataCleaner::awaitStartupClean
                 )
                 else -> null
             }

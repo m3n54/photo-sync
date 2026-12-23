@@ -6,6 +6,7 @@ import com.m3n54.photosync.data.local.FolderAlbumDao
 import com.m3n54.photosync.data.local.FolderAlbumEntity
 import com.m3n54.photosync.data.local.SyncItemDao
 import com.m3n54.photosync.data.local.SyncStatus
+import com.m3n54.photosync.data.local.SyncedBucketFingerprint
 import com.m3n54.photosync.data.local.SyncedItemEntity
 import com.m3n54.photosync.data.media.LocalMediaItem
 import com.m3n54.photosync.domain.AuthTokenProvider
@@ -40,6 +41,7 @@ class SyncRunCoordinatorTest {
         override fun observeAll(): Flow<List<SyncedItemEntity>> = flowOf(emptyList())
         override suspend fun getAll(): List<SyncedItemEntity> = emptyList()
         override suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity> = emptyList()
+        override suspend fun getSyncedBucketFingerprints(): List<SyncedBucketFingerprint> = emptyList()
         override suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity> = emptyList()
         override suspend fun upsert(item: SyncedItemEntity) = Unit
         override suspend fun upsertAll(items: List<SyncedItemEntity>) {
@@ -48,6 +50,10 @@ class SyncRunCoordinatorTest {
         override suspend fun updateStatusForIdsChunk(
             ids: List<Long>,
             status: SyncStatus,
+            updatedAt: Long
+        ) = Unit
+        override suspend fun markSyncedAsLocalDeletedChunk(
+            ids: List<Long>,
             updatedAt: Long
         ) = Unit
         override suspend fun resetStaleStatus(
@@ -163,12 +169,17 @@ class SyncRunCoordinatorTest {
             override fun observeAll(): Flow<List<SyncedItemEntity>> = flowOf(emptyList())
             override suspend fun getAll(): List<SyncedItemEntity> = emptyList()
             override suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity> = emptyList()
+            override suspend fun getSyncedBucketFingerprints(): List<SyncedBucketFingerprint> = emptyList()
             override suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity> = emptyList()
             override suspend fun upsert(item: SyncedItemEntity) = Unit
             override suspend fun upsertAll(items: List<SyncedItemEntity>) = Unit
             override suspend fun updateStatusForIdsChunk(
                 ids: List<Long>,
                 status: SyncStatus,
+                updatedAt: Long
+            ) = Unit
+            override suspend fun markSyncedAsLocalDeletedChunk(
+                ids: List<Long>,
                 updatedAt: Long
             ) = Unit
             override suspend fun resetStaleStatus(
@@ -251,6 +262,7 @@ class SyncRunCoordinatorTest {
             override fun observeAll(): Flow<List<SyncedItemEntity>> = flowOf(emptyList())
             override suspend fun getAll(): List<SyncedItemEntity> = emptyList()
             override suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity> = emptyList()
+            override suspend fun getSyncedBucketFingerprints(): List<SyncedBucketFingerprint> = emptyList()
             override suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity> = emptyList()
             override suspend fun upsert(item: SyncedItemEntity) = Unit
             override suspend fun upsertAll(items: List<SyncedItemEntity>) {
@@ -259,6 +271,10 @@ class SyncRunCoordinatorTest {
             override suspend fun updateStatusForIdsChunk(
                 ids: List<Long>,
                 status: SyncStatus,
+                updatedAt: Long
+            ) = Unit
+            override suspend fun markSyncedAsLocalDeletedChunk(
+                ids: List<Long>,
                 updatedAt: Long
             ) = Unit
             override suspend fun resetStaleStatus(
@@ -333,6 +349,7 @@ class SyncRunCoordinatorTest {
             override fun observeAll(): Flow<List<SyncedItemEntity>> = flowOf(emptyList())
             override suspend fun getAll(): List<SyncedItemEntity> = emptyList()
             override suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity> = emptyList()
+            override suspend fun getSyncedBucketFingerprints(): List<SyncedBucketFingerprint> = emptyList()
             override suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity> = emptyList()
             override suspend fun upsert(item: SyncedItemEntity) = Unit
             override suspend fun upsertAll(items: List<SyncedItemEntity>) {
@@ -341,6 +358,10 @@ class SyncRunCoordinatorTest {
             override suspend fun updateStatusForIdsChunk(
                 ids: List<Long>,
                 status: SyncStatus,
+                updatedAt: Long
+            ) = Unit
+            override suspend fun markSyncedAsLocalDeletedChunk(
+                ids: List<Long>,
                 updatedAt: Long
             ) = Unit
             override suspend fun resetStaleStatus(

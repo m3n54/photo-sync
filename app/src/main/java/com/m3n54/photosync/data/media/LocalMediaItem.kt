@@ -13,6 +13,5 @@ data class LocalMediaItem(
     val dateModifiedSec: Long,
     val isVideo: Boolean
 ) {
-    val fingerprint: String
-        get() = "${displayName}_${sizeBytes}_${dateModifiedSec}"
+    val fingerprint: String = "${displayName}_${sizeBytes}_${dateModifiedSec}"
 }

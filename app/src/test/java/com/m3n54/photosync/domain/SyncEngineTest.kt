@@ -29,7 +29,11 @@ class SyncEngineTest {
         db = Room.inMemoryDatabaseBuilder(
             ApplicationProvider.getApplicationContext(),
             SyncDatabase::class.java
-        ).allowMainThreadQueries().build()
+        )
+            .allowMainThreadQueries()
+            .setQueryExecutor { it.run() }
+            .setTransactionExecutor { it.run() }
+            .build()
     }
 
     @After
@@ -432,5 +436,231 @@ class SyncEngineTest {
         assertEquals(listOf(1L, 2L), db.syncItemDao().getByStatus(SyncStatus.PENDING).map { it.mediaStoreId })
         assertEquals(0, db.syncItemDao().getByStatus(SyncStatus.FAILED).size)
         assertEquals(0, db.syncItemDao().getByStatus(SyncStatus.UPLOADING).size)
+    }
+
+    @Test
+    fun mismatchedPartialBatchCreateResponseNeverBindsWrongMediaItemId() = runTest {
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ) = UploadResult("tok-$fileName", "sha-$fileName")
+
+            override suspend fun listAppAlbums(accessToken: String) = listOf(RemoteAlbumInfo("alb", "Camera"))
+            override suspend fun createAlbum(accessToken: String, title: String) = RemoteAlbumInfo("alb", title)
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> {
+                // Only IMG_2's outcome is returned, at index 0. IMG_1 MUST NOT inherit IMG_2's mediaItemId!
+                return listOf(BatchCreateOutcome("tok-IMG_2.jpg", true, "id-2", null))
+            }
+        }
+
+        val engine = SyncEngine(
+            tokenProvider = passThroughTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L)
+        )
+
+        var lastProgress = SyncProgress()
+        engine.syncItems(items(2)) { lastProgress = it }
+
+        assertEquals(1, lastProgress.completedCount)
+        assertEquals(1, lastProgress.failedCount)
+        val synced = db.syncItemDao().getByStatus(SyncStatus.SYNCED)
+        val failed = db.syncItemDao().getByStatus(SyncStatus.FAILED)
+        assertEquals(listOf(2L), synced.map { it.mediaStoreId })
+        assertEquals("id-2", synced.single().googleMediaItemId)
+        assertEquals(listOf(1L), failed.map { it.mediaStoreId })
+    }
+
+    @Test
+    fun partiallyBlankTokensNeverTriggerPositionalFallback() = runTest {
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ) = UploadResult("tok-$fileName", "sha-$fileName")
+
+            override suspend fun listAppAlbums(accessToken: String) = listOf(RemoteAlbumInfo("alb", "Camera"))
+            override suspend fun createAlbum(accessToken: String, title: String) = RemoteAlbumInfo("alb", title)
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> {
+                return listOf(
+                    BatchCreateOutcome(null, true, "id-2", null),
+                    BatchCreateOutcome("tok-IMG_2.jpg", true, "id-2", null)
+                )
+            }
+        }
+
+        val engine = SyncEngine(
+            tokenProvider = passThroughTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L)
+        )
+
+        var lastProgress = SyncProgress()
+        engine.syncItems(items(2)) { lastProgress = it }
+
+        assertEquals(1, lastProgress.completedCount)
+        assertEquals(1, lastProgress.failedCount)
+        assertEquals(listOf(2L), db.syncItemDao().getByStatus(SyncStatus.SYNCED).map { it.mediaStoreId })
+        assertEquals(listOf(1L), db.syncItemDao().getByStatus(SyncStatus.FAILED).map { it.mediaStoreId })
+    }
+
+    @Test
+    fun allBlankTokensWithMatchingSizeAllowPositionalFallback() = runTest {
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ) = UploadResult("tok-$fileName", "sha-$fileName")
+
+            override suspend fun listAppAlbums(accessToken: String) = listOf(RemoteAlbumInfo("alb", "Camera"))
+            override suspend fun createAlbum(accessToken: String, title: String) = RemoteAlbumInfo("alb", title)
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> {
+                return listOf(
+                    BatchCreateOutcome(null, true, "id-1", null),
+                    BatchCreateOutcome(null, true, "id-2", null)
+                )
+            }
+        }
+
+        val engine = SyncEngine(
+            tokenProvider = passThroughTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L)
+        )
+
+        var lastProgress = SyncProgress()
+        engine.syncItems(items(2)) { lastProgress = it }
+
+        assertEquals(2, lastProgress.completedCount)
+        assertEquals(0, lastProgress.failedCount)
+    }
+
+    @Test
+    fun epochChangePreventsEvictBucketOn404() = runTest {
+        db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "alb-b", "Camera", 1L))
+        var epoch = 1L
+        val epochTokens = object : AuthTokenProvider {
+            override fun currentEpoch(): Long = epoch
+            override suspend fun <T> withFreshAccessToken(block: suspend (String) -> T): T = block("tok")
+        }
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ) = UploadResult("tok-$fileName", "sha-$fileName")
+
+            override suspend fun listAppAlbums(accessToken: String) = emptyList<RemoteAlbumInfo>()
+            override suspend fun createAlbum(accessToken: String, title: String) = RemoteAlbumInfo("new-alb", title)
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> {
+                epoch = 2L
+                throw HttpApiException(404, "Album missing")
+            }
+        }
+
+        val engine = SyncEngine(
+            tokenProvider = epochTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L)
+        )
+
+        engine.syncItems(items(1)) {}
+        assertEquals("alb-b", db.folderAlbumDao().getByBucket("Camera")?.googleAlbumId)
+    }
+
+    @Test
+    fun splitsLargeByteItemsIntoSmallerBatchesForIncrementalCommit() = runTest {
+        val batchSizes = mutableListOf<Int>()
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ): UploadResult = UploadResult("tok-$fileName", "sha-$fileName")
+
+            override suspend fun listAppAlbums(accessToken: String) =
+                listOf(RemoteAlbumInfo("alb-cam", "Camera"))
+
+            override suspend fun createAlbum(accessToken: String, title: String) =
+                RemoteAlbumInfo("alb-cam", title)
+
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> {
+                batchSizes.add(items.size)
+                return items.map { BatchCreateOutcome(it.uploadToken, true, "m-${it.uploadToken}", null) }
+            }
+        }
+
+        val largeVideos = (1L..3L).map { idx ->
+            LocalMediaItem(
+                mediaStoreId = idx,
+                contentUri = Uri.parse("content://media/$idx"),
+                displayName = "VID_$idx.mp4",
+                bucketName = "Camera",
+                mimeType = "video/mp4",
+                sizeBytes = 40L * 1024L * 1024L, // 40 MB each -> exceeds 64 MB threshold on item 2
+                dateTakenMillis = 1700000000000L + idx,
+                dateModifiedSec = 1700000000L,
+                isVideo = true
+            )
+        }
+
+        val engine = SyncEngine(
+            tokenProvider = passThroughTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L)
+        )
+
+        engine.syncItems(largeVideos) {}
+        assertEquals(listOf(1, 1, 1), batchSizes)
+        assertEquals(3, db.syncItemDao().getByStatus(SyncStatus.SYNCED).size)
     }
 }

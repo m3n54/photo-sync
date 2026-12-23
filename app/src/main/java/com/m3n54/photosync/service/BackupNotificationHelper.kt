@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.m3n54.photosync.MainActivity
 import com.m3n54.photosync.R
@@ -60,22 +61,6 @@ object BackupNotificationHelper {
             progress.authRequired -> context.getString(R.string.notif_auth_expired)
             progress.stoppedByUser -> context.getString(R.string.notif_stopped, progress.completedCount, progress.failedCount)
             else -> context.getString(R.string.notif_finished, progress.completedCount, progress.failedCount)
-        }
-    }
-
-    fun formatProgressText(progress: SyncProgress): String {
-        return when {
-            progress.isRunning && progress.currentBytesTotal > 0L -> {
-                val pct = ((progress.currentBytesUploaded * 100L) / progress.currentBytesTotal)
-                    .coerceIn(0L, 100L)
-                "Mengunggah ${progress.currentIndex}/${progress.totalCount} ($pct%): ${progress.currentFileName}"
-            }
-            progress.isRunning -> {
-                "Mengunggah ${progress.currentIndex}/${progress.totalCount}: ${progress.currentFileName}"
-            }
-            progress.authRequired -> "Sesi login kedaluwarsa. Buka app untuk login ulang via Opera."
-            progress.stoppedByUser -> "Dihentikan: ${progress.completedCount} berhasil, ${progress.failedCount} gagal"
-            else -> "Selesai: ${progress.completedCount} berhasil, ${progress.failedCount} gagal"
         }
     }
 
@@ -135,10 +120,10 @@ object BackupNotificationHelper {
 
     fun notifyProgressIfPermitted(context: Context, progress: SyncProgress) {
         if (!MediaPermissionsHelper.hasNotificationPermission(context)) return
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         if (progress.isRunning) {
             val prev = lastNotifyTimeMs.get()
-            if (now - prev < THROTTLE_MS) return
+            if (prev > 0L && now - prev < THROTTLE_MS) return
             lastNotifyTimeMs.set(now)
         } else {
             lastNotifyTimeMs.set(now)

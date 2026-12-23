@@ -30,7 +30,7 @@ class BackupNotificationHelperTest {
         )
         val notification = BackupNotificationHelper.buildProgressNotification(
             context = context,
-            text = BackupNotificationHelper.formatProgressText(progress),
+            text = BackupNotificationHelper.formatProgressText(context, progress),
             progress = progress.currentIndex,
             max = progress.totalCount,
             isRunning = progress.isRunning
@@ -38,7 +38,7 @@ class BackupNotificationHelperTest {
 
         assertEquals(0, notification.flags and Notification.FLAG_ONGOING_EVENT)
         assertNotNull(notification.contentIntent)
-        assertTrue(BackupNotificationHelper.formatProgressText(progress).contains("kedaluwarsa", ignoreCase = true))
+        assertTrue(BackupNotificationHelper.formatProgressText(context, progress).contains("kedaluwarsa", ignoreCase = true))
     }
 
     @Test
@@ -52,7 +52,7 @@ class BackupNotificationHelperTest {
             currentBytesUploaded = 50L,
             currentBytesTotal = 100L
         )
-        val text = BackupNotificationHelper.formatProgressText(progress)
+        val text = BackupNotificationHelper.formatProgressText(context, progress)
         assertTrue(text.contains("50%"))
 
         val notification = BackupNotificationHelper.buildProgressNotification(

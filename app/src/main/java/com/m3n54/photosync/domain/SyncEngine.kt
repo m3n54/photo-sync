@@ -28,7 +28,7 @@ class SyncEngine(
     private val albumResolver: AlbumResolver,
     private val apiClient: PhotosRemoteGateway,
     private val retryPolicy: RetryPolicy = RetryPolicy(),
-    private val shouldCommitPartialBatchOnCancel: () -> Boolean = { false }
+    private val shouldCommitPartialBatchOnCancel: () -> Boolean = { true }
 ) {
     private data class UploadedEntry(
         val item: LocalMediaItem,
@@ -56,7 +56,9 @@ class SyncEngine(
                 var albumId: String? = null
                 try {
                     albumId = retryPolicy.execute {
+                        if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
                         tokenProvider.withFreshAccessToken { token ->
+                            if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
                             albumResolver.resolveOrCreateAlbumId(token, bucketName)
                         }
                     }
@@ -76,7 +78,7 @@ class SyncEngine(
                     continue
                 }
 
-                for (chunk in bucketItems.chunked(MAX_BATCH_SIZE)) {
+                for (chunk in chunkByCountAndBytes(bucketItems)) {
                     if (!isEpochValid(startEpoch)) break
                     val uploadedChunk = mutableListOf<UploadedEntry>()
                     val uploadingEntities = chunk.map { item ->
@@ -109,7 +111,9 @@ class SyncEngine(
                             try {
                                 var uploadResult: UploadResult? = null
                                 retryPolicy.execute {
+                                    if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
                                     tokenProvider.withFreshAccessToken { token ->
+                                        if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
                                         uploadResult = apiClient.uploadResumable(
                                             accessToken = token,
                                             contentUri = item.contentUri,
@@ -249,20 +253,25 @@ class SyncEngine(
         onAuthExpired: () -> Unit,
         treatTransportFailureAsPending: Boolean
     ) {
+        var activeAlbumIdForFailure = initialAlbumId
         try {
             var activeAlbumId = initialAlbumId
             val outcomes = try {
-                batchCreateWithRetry(activeAlbumId, uploadedChunk)
+                batchCreateWithRetry(activeAlbumId, uploadedChunk, startEpoch)
             } catch (httpEx: HttpApiException) {
-                if (httpEx.statusCode in listOf(400, 403, 404)) {
+                if (httpEx.statusCode in RETRYABLE_ALBUM_ERROR_CODES) {
+                    if (!isEpochValid(startEpoch)) return
                     albumResolver.evictBucket(bucketName)
                     activeAlbumId = retryPolicy.execute {
+                        if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
                         tokenProvider.withFreshAccessToken { token ->
+                            if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
                             albumResolver.resolveOrCreateAlbumId(token, bucketName)
                         }
                     }
+                    activeAlbumIdForFailure = activeAlbumId
                     onAlbumResolved(activeAlbumId)
-                    batchCreateWithRetry(activeAlbumId, uploadedChunk)
+                    batchCreateWithRetry(activeAlbumId, uploadedChunk, startEpoch)
                 } else {
                     throw httpEx
                 }
@@ -274,12 +283,15 @@ class SyncEngine(
                 outcome.uploadToken?.let { it to outcome }
             }.toMap()
 
+            val allTokensBlank = outcomes.size == uploadedChunk.size &&
+                outcomes.all { it.uploadToken.isNullOrBlank() }
+            val outcomesByIndex = mutableListOf<Boolean>()
             val committedEntities = uploadedChunk.mapIndexed { idx, entry ->
-                inFlightItems.remove(entry.item.mediaStoreId)
-                val res = outcomeByToken[entry.uploadToken] ?: outcomes.getOrNull(idx)
+                val indexedFallback = if (allTokensBlank) outcomes.getOrNull(idx) else null
+                val res = outcomeByToken[entry.uploadToken] ?: indexedFallback
                 val mediaId = res?.mediaItemId?.takeIf { it.isNotBlank() }
                 if (res?.success == true && mediaId != null) {
-                    onCompleted()
+                    outcomesByIndex.add(true)
                     entity(
                         item = entry.item,
                         status = SyncStatus.SYNCED,
@@ -289,7 +301,7 @@ class SyncEngine(
                         contentSha256 = entry.contentSha256
                     )
                 } else {
-                    onFailed()
+                    outcomesByIndex.add(false)
                     entity(
                         item = entry.item,
                         status = SyncStatus.FAILED,
@@ -300,8 +312,14 @@ class SyncEngine(
                     )
                 }
             }
-            if (!isEpochValid(startEpoch)) return
-            syncItemDao.upsertAll(committedEntities)
+            withContext(NonCancellable) {
+                if (!isEpochValid(startEpoch)) return@withContext
+                syncItemDao.upsertAll(committedEntities)
+                uploadedChunk.forEachIndexed { idx, entry ->
+                    inFlightItems.remove(entry.item.mediaStoreId)
+                    if (outcomesByIndex[idx]) onCompleted() else onFailed()
+                }
+            }
         } catch (ce: CancellationException) {
             if (!treatTransportFailureAsPending) throw ce
         } catch (authEx: AuthExpiredException) {
@@ -310,29 +328,65 @@ class SyncEngine(
         } catch (err: Exception) {
             if (treatTransportFailureAsPending || !isEpochValid(startEpoch)) return
             val failedEntities = uploadedChunk.map { entry ->
-                onFailed()
-                inFlightItems.remove(entry.item.mediaStoreId)
                 entity(
                     entry.item,
                     SyncStatus.FAILED,
                     null,
-                    initialAlbumId,
+                    activeAlbumIdForFailure,
                     err.message ?: "batchCreate gagal",
                     null
                 )
             }
-            syncItemDao.upsertAll(failedEntities)
+            withContext(NonCancellable) {
+                if (!isEpochValid(startEpoch)) return@withContext
+                syncItemDao.upsertAll(failedEntities)
+                uploadedChunk.forEach { entry ->
+                    inFlightItems.remove(entry.item.mediaStoreId)
+                    onFailed()
+                }
+            }
         }
+    }
+
+    private fun chunkByCountAndBytes(items: List<LocalMediaItem>): List<List<LocalMediaItem>> {
+        if (items.isEmpty()) return emptyList()
+        val chunks = mutableListOf<List<LocalMediaItem>>()
+        var current = mutableListOf<LocalMediaItem>()
+        var currentBytes = 0L
+        for (item in items) {
+            val itemBytes = item.sizeBytes.coerceAtLeast(0L)
+            if (current.isNotEmpty() &&
+                (current.size >= MAX_BATCH_SIZE || currentBytes + itemBytes > MAX_BATCH_BYTES)
+            ) {
+                chunks.add(current)
+                current = mutableListOf()
+                currentBytes = 0L
+            }
+            current.add(item)
+            currentBytes += itemBytes
+            if (current.size >= MAX_BATCH_SIZE || currentBytes >= MAX_BATCH_BYTES) {
+                chunks.add(current)
+                current = mutableListOf()
+                currentBytes = 0L
+            }
+        }
+        if (current.isNotEmpty()) {
+            chunks.add(current)
+        }
+        return chunks
     }
 
     private fun isEpochValid(startEpoch: Long): Boolean = tokenProvider.currentEpoch() == startEpoch
 
     private suspend fun batchCreateWithRetry(
         albumId: String,
-        entries: List<UploadedEntry>
+        entries: List<UploadedEntry>,
+        startEpoch: Long
     ): List<BatchCreateOutcome> {
         return retryPolicy.execute {
+            if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
             tokenProvider.withFreshAccessToken { token ->
+                if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
                 apiClient.batchCreateMediaItems(
                     accessToken = token,
                     albumId = albumId,
@@ -365,7 +419,9 @@ class SyncEngine(
 
     private companion object {
         const val MAX_BATCH_SIZE = 50
+        const val MAX_BATCH_BYTES = 64L * 1024L * 1024L
         const val PROGRESS_THROTTLE_MS = 250L
         const val FLUSH_ON_STOP_TIMEOUT_MS = 10_000L
+        val RETRYABLE_ALBUM_ERROR_CODES = setOf(400, 403, 404)
     }
 }

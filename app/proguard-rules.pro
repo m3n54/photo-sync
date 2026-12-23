@@ -16,18 +16,16 @@
 -keepclasseswithmembers class com.m3n54.photosync.data.remote.**$Companion {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keep class com.m3n54.photosync.GalleryRoute { *; }
--keep class com.m3n54.photosync.ViewerRoute** { *; }
--keep class com.m3n54.photosync.SettingsRoute { *; }
+-keep,includedescriptorclasses class com.m3n54.photosync.ui.navigation.**$$serializer { *; }
+-keep class com.m3n54.photosync.ui.navigation.** { *; }
 
 # WorkManager Workers instantiated via reflection / custom WorkerFactory
 -keep class * extends androidx.work.ListenableWorker {
     public <init>(...);
 }
 
-# Room Database & TypeConverters
+# Room Database
 -keep class * extends androidx.room.RoomDatabase
--keep class com.m3n54.photosync.data.local.SyncConverters { *; }
 -dontwarn androidx.room.paging.**
 
 # AppAuth-Android

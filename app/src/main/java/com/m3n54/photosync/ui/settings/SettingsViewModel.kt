@@ -6,7 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.m3n54.photosync.BuildConfig
 import com.m3n54.photosync.R
-import com.m3n54.photosync.auth.EncryptedAuthStore
+import com.m3n54.photosync.auth.AuthStore
 import com.m3n54.photosync.auth.GoogleAuthManager
 import com.m3n54.photosync.data.local.FolderAlbumDao
 import com.m3n54.photosync.data.local.SyncItemDao
@@ -20,8 +20,8 @@ import com.m3n54.photosync.data.remote.UpdateCheckResult
 import com.m3n54.photosync.data.remote.UpdateException
 import com.m3n54.photosync.data.update.ApkInstallerHelper
 import com.m3n54.photosync.domain.OAuthClientIdValidator
+import com.m3n54.photosync.service.AccountDataCleaner
 import com.m3n54.photosync.service.AutoBackupScheduler
-import com.m3n54.photosync.service.BackupForegroundService
 import com.m3n54.photosync.service.BackupProgressBus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -29,19 +29,23 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface AppUpdateState {
     data object Idle : AppUpdateState
     data object Checking : AppUpdateState
     data class UpToDate(val currentVersion: String) : AppUpdateState
+    data class NoReleasePublished(val currentVersion: String) : AppUpdateState
     data class Available(val info: AppUpdateInfo) : AppUpdateState
     data class Downloading(val info: AppUpdateInfo, val progressPercent: Int) : AppUpdateState
     data class ReadyToInstall(
@@ -69,14 +73,22 @@ data class SettingsUiState(
 class SettingsViewModel(
     private val appContext: Context,
     private val authManager: GoogleAuthManager,
-    private val authStore: EncryptedAuthStore,
+    private val authStore: AuthStore,
     private val syncItemDao: SyncItemDao,
     private val folderAlbumDao: FolderAlbumDao,
     private val prefsStore: SyncPreferencesStore,
     private val mediaCacheRepo: MediaCacheRepository,
     private val progressBus: BackupProgressBus,
     private val appUpdateClient: AppUpdateClient? = null,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val accountDataCleaner: AccountDataCleaner = AccountDataCleaner(
+        appContext = appContext,
+        authStore = authStore,
+        syncItemDao = syncItemDao,
+        folderAlbumDao = folderAlbumDao,
+        progressBus = progressBus
+    ),
+    private val verifyDownloadedApk: (File) -> Unit = {}
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -84,16 +96,23 @@ class SettingsViewModel(
     )
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
+    @Volatile
     private var downloadJob: Job? = null
+    private val downloadGeneration = AtomicLong(0L)
 
     init {
         viewModelScope.launch {
             withContext(ioDispatcher) {
-                authManager.refreshSession()
+                runCatching { authManager.refreshSession() }
             }
             if (authStore.consumeRecoveryFlag()) {
+                withContext(NonCancellable + ioDispatcher) {
+                    accountDataCleaner.wipeAccountData(stopActiveSync = true)
+                }
                 _uiState.update {
-                    it.copy(statusMessage = "Penyimpanan sesi direset karena kunci keamanan berubah. Silakan login ulang.")
+                    it.copy(
+                        statusMessage = appContext.getString(R.string.settings_status_session_reset_corruption)
+                    )
                 }
             }
         }
@@ -114,17 +133,20 @@ class SettingsViewModel(
             }
         }
         viewModelScope.launch {
-            mediaCacheRepo.mediaFlow.collect { media ->
-                val buckets = MediaStoreRepository.extractBuckets(media)
-                _uiState.update { it.copy(availableBuckets = buckets) }
-            }
+            mediaCacheRepo.mediaFlow
+                .map { media -> MediaStoreRepository.extractBuckets(media) }
+                .distinctUntilChanged()
+                .flowOn(ioDispatcher)
+                .collect { buckets ->
+                    _uiState.update { it.copy(availableBuckets = buckets) }
+                }
         }
     }
 
     fun refreshSession() {
         viewModelScope.launch {
             withContext(ioDispatcher) {
-                authManager.refreshSession()
+                runCatching { authManager.refreshSession() }
             }
         }
     }
@@ -136,28 +158,40 @@ class SettingsViewModel(
     fun handleAuthResponse(intent: Intent) {
         viewModelScope.launch {
             withContext(NonCancellable) {
-                authManager.handleAuthResponse(intent)
+                authManager.handleAuthResponse(
+                    intent = intent,
+                    onBeforePublishAccountSwitch = {
+                        accountDataCleaner.wipeAccountData(stopActiveSync = true)
+                    }
+                )
                     .onSuccess { outcome ->
-                        if (outcome.accountChanged) {
-                            withContext(ioDispatcher) {
-                                BackupForegroundService.stopBackup(appContext)
-                                AutoBackupScheduler.cancelAll(appContext)
-                                progressBus.awaitIdle(SYNC_STOP_WAIT_MS)
-                                syncItemDao.clearAll()
-                                folderAlbumDao.clearAll()
-                                progressBus.resetAll()
-                            }
-                        } else {
+                        if (!outcome.accountChanged) {
                             progressBus.clearSummary()
                         }
-                        _uiState.update {
-                            val suffix = if (outcome.accountChanged) " (riwayat akun lama dibersihkan)" else ""
-                            it.copy(statusMessage = "Login berhasil: ${outcome.email ?: "Terhubung"}$suffix")
+                        val currentSettings = prefsStore.currentSettings()
+                        if (currentSettings.autoBackupEnabled) {
+                            AutoBackupScheduler.syncSchedule(appContext, currentSettings)
+                        }
+                        val displayAccount = outcome.email
+                            ?: appContext.getString(R.string.settings_status_login_connected_fallback)
+                        val msg = if (outcome.accountChanged) {
+                            appContext.getString(R.string.settings_status_login_success_switched, displayAccount)
+                        } else {
+                            appContext.getString(R.string.settings_status_login_success, displayAccount)
+                        }
+                        _uiState.update { it.copy(statusMessage = msg) }
+                        if (outcome.accountChanged) {
+                            authManager.revokeTokenBestEffort(outcome.previousTokenToRevoke)
                         }
                     }
                     .onFailure { err ->
-                        val safeMsg = err.message?.take(120) ?: "Otentikasi gagal"
-                        _uiState.update { it.copy(statusMessage = "Login gagal: $safeMsg") }
+                        val safeMsg = err.message?.take(120)
+                            ?: appContext.getString(R.string.settings_status_auth_failed_fallback)
+                        _uiState.update {
+                            it.copy(
+                                statusMessage = appContext.getString(R.string.settings_status_login_failed, safeMsg)
+                            )
+                        }
                     }
             }
         }
@@ -167,16 +201,11 @@ class SettingsViewModel(
         viewModelScope.launch {
             val tokenToRevoke = withContext(NonCancellable + ioDispatcher) {
                 val token = authManager.clearLocalAuthForSignOut()
-                BackupForegroundService.stopBackup(appContext)
-                AutoBackupScheduler.cancelAll(appContext)
-                progressBus.awaitIdle(SYNC_STOP_WAIT_MS)
-                syncItemDao.clearAll()
-                folderAlbumDao.clearAll()
-                progressBus.resetAll()
+                accountDataCleaner.wipeAccountData(stopActiveSync = true)
                 token
             }
             _uiState.update {
-                it.copy(statusMessage = "Akun terputus dan riwayat sync lokal dibersihkan.")
+                it.copy(statusMessage = appContext.getString(R.string.settings_status_signed_out))
             }
             authManager.revokeTokenBestEffort(tokenToRevoke)
         }
@@ -187,7 +216,10 @@ class SettingsViewModel(
         AutoBackupScheduler.syncSchedule(appContext, prefsStore.currentSettings())
         _uiState.update {
             it.copy(
-                statusMessage = if (enabled) "Auto-Backup terjadwal aktif." else "Auto-Backup terjadwal dimatikan."
+                statusMessage = appContext.getString(
+                    if (enabled) R.string.settings_status_autobackup_enabled
+                    else R.string.settings_status_autobackup_disabled
+                )
             )
         }
     }
@@ -220,28 +252,34 @@ class SettingsViewModel(
         AutoBackupScheduler.enqueueImmediate(appContext, current)
         _uiState.update {
             it.copy(
-                statusMessage = if (current.wifiOnly) {
-                    "Auto-backup diantrekan (menunggu Wi-Fi)."
-                } else {
-                    "Auto-backup diantrekan."
-                }
+                statusMessage = appContext.getString(
+                    if (current.wifiOnly) R.string.settings_status_autobackup_queued_wifi
+                    else R.string.settings_status_autobackup_queued
+                )
             )
         }
     }
 
     fun resetSyncHistory() {
-        if (progressBus.isSyncActive()) {
-            _uiState.update {
-                it.copy(statusMessage = "Tidak dapat mereset riwayat saat proses backup sedang berjalan.")
-            }
-            return
-        }
         viewModelScope.launch {
-            withContext(ioDispatcher) {
-                syncItemDao.clearAll()
-                folderAlbumDao.clearAll()
+            val acquiredGeneration = progressBus.tryAcquireGeneration()
+            if (acquiredGeneration == null) {
+                _uiState.update {
+                    it.copy(statusMessage = appContext.getString(R.string.settings_status_reset_blocked))
+                }
+                return@launch
             }
-            _uiState.update { it.copy(statusMessage = "Riwayat sync dan peta album direset.") }
+            try {
+                withContext(ioDispatcher) {
+                    syncItemDao.clearAll()
+                    folderAlbumDao.clearAll()
+                }
+                _uiState.update {
+                    it.copy(statusMessage = appContext.getString(R.string.settings_status_reset_done))
+                }
+            } finally {
+                progressBus.releaseIfGeneration(acquiredGeneration)
+            }
         }
     }
 
@@ -254,10 +292,18 @@ class SettingsViewModel(
         viewModelScope.launch {
             try {
                 val result = client.checkLatestRelease()
+                if (result is UpdateCheckResult.UpToDate || result is UpdateCheckResult.NoReleasePublished) {
+                    withContext(ioDispatcher) {
+                        ApkInstallerHelper.clearUpdateCache(appContext)
+                    }
+                }
                 _uiState.update {
                     when (result) {
                         is UpdateCheckResult.UpToDate -> it.copy(
                             updateState = AppUpdateState.UpToDate(result.currentVersion)
+                        )
+                        is UpdateCheckResult.NoReleasePublished -> it.copy(
+                            updateState = AppUpdateState.NoReleasePublished(result.currentVersion)
                         )
                         is UpdateCheckResult.UpdateAvailable -> it.copy(
                             updateState = AppUpdateState.Available(result.info)
@@ -281,25 +327,30 @@ class SettingsViewModel(
         val client = appUpdateClient ?: return
         val available = _uiState.value.updateState as? AppUpdateState.Available ?: return
         val info = available.info
+        val generation = downloadGeneration.incrementAndGet()
 
         _uiState.update { it.copy(updateState = AppUpdateState.Downloading(info, 0)) }
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            val selfJob = currentCoroutineContext()[Job]
             val destination = ApkInstallerHelper.targetApkFile(appContext)
             try {
-                val apkFile = client.downloadApk(info, destination) { pct ->
-                    if (downloadJob !== selfJob) return@downloadApk
+                val apkFile = client.downloadApk(
+                    info = info,
+                    destinationFile = destination,
+                    isStillCurrent = { downloadGeneration.get() == generation },
+                    verifyDownloadedApk = verifyDownloadedApk
+                ) { pct ->
+                    if (downloadGeneration.get() != generation) return@downloadApk
                     _uiState.update { state ->
-                        if (downloadJob === selfJob && state.updateState is AppUpdateState.Downloading) {
+                        if (downloadGeneration.get() == generation && state.updateState is AppUpdateState.Downloading) {
                             state.copy(updateState = AppUpdateState.Downloading(info, pct))
                         } else {
                             state
                         }
                     }
                 }
-                if (downloadJob === selfJob) {
+                if (downloadGeneration.get() == generation) {
                     _uiState.update { state ->
-                        if (downloadJob === selfJob) {
+                        if (downloadGeneration.get() == generation) {
                             state.copy(updateState = AppUpdateState.ReadyToInstall(info, apkFile))
                         } else {
                             state
@@ -307,9 +358,9 @@ class SettingsViewModel(
                     }
                 }
             } catch (e: CancellationException) {
-                if (downloadJob === selfJob) {
+                if (downloadGeneration.get() == generation) {
                     _uiState.update { state ->
-                        if (downloadJob === selfJob && state.updateState is AppUpdateState.Downloading) {
+                        if (downloadGeneration.get() == generation && state.updateState is AppUpdateState.Downloading) {
                             state.copy(updateState = AppUpdateState.Available(info))
                         } else {
                             state
@@ -318,14 +369,14 @@ class SettingsViewModel(
                 }
                 throw e
             } catch (err: Exception) {
-                if (downloadJob === selfJob) {
+                if (downloadGeneration.get() == generation) {
                     val msg = if (err is UpdateException) {
                         err.message ?: appContext.getString(R.string.settings_update_download_failed)
                     } else {
                         appContext.getString(R.string.settings_update_download_failed)
                     }
                     _uiState.update { state ->
-                        if (downloadJob === selfJob) {
+                        if (downloadGeneration.get() == generation) {
                             state.copy(updateState = AppUpdateState.Error(msg))
                         } else {
                             state
@@ -333,7 +384,7 @@ class SettingsViewModel(
                     }
                 }
             } finally {
-                if (downloadJob === selfJob) {
+                if (downloadGeneration.get() == generation) {
                     downloadJob = null
                 }
             }
@@ -343,6 +394,7 @@ class SettingsViewModel(
     }
 
     fun cancelDownload() {
+        downloadGeneration.incrementAndGet()
         val job = downloadJob
         downloadJob = null
         job?.cancel()
@@ -362,7 +414,7 @@ class SettingsViewModel(
     }
 
     fun notifyInstallPermissionNeeded() {
-        val msg = "Aktifkan izin \"Izinkan dari sumber ini\", lalu tekan Install lagi."
+        val msg = appContext.getString(R.string.settings_update_permission_needed)
         _uiState.update { state ->
             val current = state.updateState
             if (current is AppUpdateState.ReadyToInstall) {
@@ -383,9 +435,5 @@ class SettingsViewModel(
                 state.copy(statusMessage = safeMsg)
             }
         }
-    }
-
-    private companion object {
-        const val SYNC_STOP_WAIT_MS = 2_000L
     }
 }

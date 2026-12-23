@@ -4,12 +4,16 @@ import android.content.ContentResolver
 import android.content.ContentUris
 import android.net.Uri
 import android.provider.MediaStore
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-class MediaStoreRepository(private val contentResolver: ContentResolver) {
+class MediaStoreRepository(
+    private val contentResolver: ContentResolver,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+) {
 
-    suspend fun loadAllMedia(): List<LocalMediaItem> = withContext(Dispatchers.IO) {
+    suspend fun loadAllMedia(): List<LocalMediaItem> = withContext(ioDispatcher) {
         val combined = ArrayList<LocalMediaItem>(256)
         combined.addAll(
             queryCollection(
@@ -33,8 +37,11 @@ class MediaStoreRepository(private val contentResolver: ContentResolver) {
         combined
     }
 
-    suspend fun loadMediaByIds(ids: Set<Long>): List<LocalMediaItem> = withContext(Dispatchers.IO) {
+    suspend fun loadMediaByIds(ids: Set<Long>): List<LocalMediaItem> = withContext(ioDispatcher) {
         if (ids.isEmpty()) return@withContext emptyList()
+        if (ids.size > FULL_SCAN_THRESHOLD) {
+            return@withContext loadAllMedia().filter { it.mediaStoreId in ids }
+        }
         val combined = ArrayList<LocalMediaItem>(ids.size)
         for (chunk in ids.chunked(250)) {
             val placeholders = chunk.joinToString(",") { "?" }
@@ -62,8 +69,6 @@ class MediaStoreRepository(private val contentResolver: ContentResolver) {
         combined.sortByDescending { it.dateTakenMillis }
         combined
     }
-
-    suspend fun loadMediaById(id: Long): LocalMediaItem? = loadMediaByIds(setOf(id)).firstOrNull()
 
     private fun queryCollection(
         collection: Uri,
@@ -120,6 +125,8 @@ class MediaStoreRepository(private val contentResolver: ContentResolver) {
     }
 
     companion object {
+        private const val FULL_SCAN_THRESHOLD = 500
+
         fun extractBuckets(items: List<LocalMediaItem>): List<String> {
             return items.map { it.bucketName }.distinct().sorted()
         }

@@ -39,12 +39,18 @@
     <string name="free_up_dialog_message">Hapus %1$d file (%2$s MB) dari memori HP? Hanya file yang sudah terkonfirmasi sukses ter-backup ke Google Photos yang akan dihapus.</string>
     <string name="free_up_dialog_message_selected">Hapus %1$d file terpilih (%2$s MB) dari memori HP? File yang sudah terkonfirmasi sukses ter-backup ke Google Photos akan dihapus dari perangkat.</string>
     <string name="free_up_dialog_message_selected_skipped">Hapus %1$d file terpilih (%2$s MB) dari memori HP? %3$d file pilihan lainnya belum terkonfirmasi ter-backup ke Google Photos sehingga tidak akan dihapus.</string>
+    <string name="free_up_deleted_success">File lokal berhasil dihapus.</string>
+    <string name="free_up_deleted_count">%1$d file lokal dihapus.</string>
+    <string name="free_up_no_valid_files">Tidak ada file valid yang lolos verifikasi penghapusan.</string>
+    <string name="free_up_batch_notice">Menghapus %1$d file pertama (batas %2$d per konfirmasi).</string>
+    <string name="free_up_permission_error">Gagal meminta izin penghapusan sistem.</string>
+
     <string name="viewer_delete_local">Hapus Lokal</string>
     <string name="viewer_delete_confirm_title">Hapus salinan lokal?</string>
     <string name="viewer_delete_confirm_body">File %1$s akan dihapus dari penyimpanan HP karena sudah tersimpan di Google Photos.</string>
     <string name="viewer_backup">Backup</string>
-    <string name="viewer_uploading">Mengunggah...</string>
-    <string name="viewer_sync_running">Backup Berjalan...</string>
+    <string name="viewer_uploading">Mengunggah…</string>
+    <string name="viewer_sync_running">Backup Berjalan…</string>
     <string name="viewer_login_first">Login Dulu</string>
 
     <string name="settings_title">Pengaturan &amp; Akun</string>
@@ -59,6 +65,21 @@
     <string name="settings_btn_sign_out">Keluar</string>
     <string name="settings_sign_out_confirm_title">Keluar dari akun?</string>
     <string name="settings_sign_out_confirm_body">Token sesi akan dicabut dan riwayat sync serta peta album lokal akan dibersihkan dari perangkat.</string>
+    <string name="auth_open_browser_error">Gagal membuka browser untuk login.</string>
+    <string name="settings_status_session_reset_corruption">Penyimpanan sesi direset karena kunci keamanan berubah. Silakan login ulang.</string>
+    <string name="settings_status_login_success">Login berhasil: %1$s</string>
+    <string name="settings_status_login_success_switched">Login berhasil: %1$s (riwayat akun lama dibersihkan)</string>
+    <string name="settings_status_login_connected_fallback">Terhubung</string>
+    <string name="settings_status_login_failed">Login gagal: %1$s</string>
+    <string name="settings_status_auth_failed_fallback">Otentikasi gagal</string>
+    <string name="settings_status_signed_out">Akun terputus dan riwayat sync lokal dibersihkan.</string>
+    <string name="settings_status_autobackup_enabled">Auto-Backup terjadwal aktif.</string>
+    <string name="settings_status_autobackup_disabled">Auto-Backup terjadwal dimatikan.</string>
+    <string name="settings_status_autobackup_queued_wifi">Auto-backup diantrekan (menunggu Wi-Fi).</string>
+    <string name="settings_status_autobackup_queued">Auto-backup diantrekan.</string>
+    <string name="settings_status_reset_blocked">Tidak dapat mereset riwayat saat proses backup sedang berjalan.</string>
+    <string name="settings_status_reset_done">Riwayat sync dan peta album direset.</string>
+    <string name="settings_update_permission_needed">Aktifkan izin \"Izinkan dari sumber ini\", lalu tekan Install lagi.</string>
 
     <string name="settings_oauth_config_title">Konfigurasi OAuth Build-Time</string>
     <string name="settings_client_id_label">Google Android Client ID: %1$s</string>
@@ -85,12 +106,13 @@
     <string name="settings_update_title">Versi &amp; Pembaruan</string>
     <string name="settings_update_current_version">Versi saat ini: v%1$s</string>
     <string name="settings_update_check_button">Cek Update</string>
-    <string name="settings_update_checking">Memeriksa pembaruan...</string>
+    <string name="settings_update_checking">Memeriksa pembaruan…</string>
     <string name="settings_update_up_to_date">Aplikasi sudah versi terbaru (v%1$s).</string>
+    <string name="settings_update_no_release">Belum ada rilis publik yang tersedia (versi saat ini: v%1$s).</string>
     <string name="settings_update_dialog_title">Update tersedia: %1$s</string>
     <string name="settings_update_size_label">Ukuran file: %1$s MB</string>
     <string name="settings_update_no_changelog">Tidak ada catatan rilis.</string>
-    <string name="settings_update_downloading">Mengunduh APK... %1$d%%</string>
+    <string name="settings_update_downloading">Mengunduh APK… %1$d%%</string>
     <string name="settings_update_ready">Unduhan selesai. Siap dipasang.</string>
     <string name="settings_update_btn_download">Download &amp; Install</string>
     <string name="settings_update_btn_install">Install</string>
@@ -101,7 +123,8 @@
     <string name="settings_update_download_failed">Gagal mengunduh file APK. Silakan coba lagi.</string>
 
     <string name="notif_channel_name">Progres Backup Foto</string>
-    <string name="notif_preparing">Menyiapkan backup...</string>
+    <string name="notif_preparing">Menyiapkan backup…</string>
+    <string name="notif_auto_backup_running">Auto-backup berjalan…</string>
     <string name="notif_auth_expired">Sesi login kedaluwarsa. Buka app untuk login ulang via Opera.</string>
     <string name="notif_finished">Selesai: %1$d berhasil, %2$d gagal</string>
     <string name="notif_stopped">Dihentikan: %1$d berhasil, %2$d gagal</string>

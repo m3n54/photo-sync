@@ -290,6 +290,11 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.secondary
                         )
+                        is AppUpdateState.NoReleasePublished -> Text(
+                            stringResource(R.string.settings_update_no_release, state.currentVersion),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                         is AppUpdateState.Error -> Text(
                             state.message,
                             style = MaterialTheme.typography.bodySmall,
@@ -368,19 +373,16 @@ fun SettingsScreen(
     }
 
     val activeUpdateState = uiState.updateState
-    if (
-        activeUpdateState is AppUpdateState.Available ||
-        activeUpdateState is AppUpdateState.Downloading ||
-        activeUpdateState is AppUpdateState.ReadyToInstall
-    ) {
-        val info = when (activeUpdateState) {
-            is AppUpdateState.Available -> activeUpdateState.info
-            is AppUpdateState.Downloading -> activeUpdateState.info
-            is AppUpdateState.ReadyToInstall -> activeUpdateState.info
-            else -> return
-        }
+    val activeInfo = when (activeUpdateState) {
+        is AppUpdateState.Available -> activeUpdateState.info
+        is AppUpdateState.Downloading -> activeUpdateState.info
+        is AppUpdateState.ReadyToInstall -> activeUpdateState.info
+        else -> null
+    }
+    if (activeInfo != null) {
+        val info = activeInfo
         val sizeMb = if (info.apkSizeBytes > 0L) {
-            String.format(Locale.US, "%.1f", info.apkSizeBytes / (1024.0 * 1024.0))
+            String.format(Locale.forLanguageTag("id-ID"), "%.1f", info.apkSizeBytes / (1024.0 * 1024.0))
         } else {
             "?"
         }

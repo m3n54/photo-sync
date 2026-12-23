@@ -1,4 +1,4 @@
-package com.m3n54.photosync.data.remote
+package com.m3n54.photosync.core.network
 
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
@@ -11,6 +11,7 @@ suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont 
     cont.invokeOnCancellation {
         cancel()
     }
+    if (cont.isCancelled) return@suspendCancellableCoroutine
     enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
             if (!cont.isCancelled) {

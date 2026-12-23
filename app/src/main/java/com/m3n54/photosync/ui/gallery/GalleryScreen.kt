@@ -70,6 +70,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.request.videoFrameMillis
@@ -77,6 +78,9 @@ import com.m3n54.photosync.R
 import com.m3n54.photosync.data.local.SyncSettings
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.media.LocalMediaItem
+import com.m3n54.photosync.domain.SyncProgress
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 
 private data class FreeUpDialogState(
@@ -90,6 +94,7 @@ private data class FreeUpDialogState(
 @Composable
 fun GalleryScreen(
     uiState: GalleryUiState,
+    syncProgressFlow: StateFlow<SyncProgress> = MutableStateFlow(SyncProgress()),
     isSignedIn: Boolean,
     hasPermission: Boolean,
     onRequestPermission: () -> Unit,
@@ -118,9 +123,10 @@ fun GalleryScreen(
     val tileMetrics = remember(uiState.gridColumns) {
         GridTileMetrics.forColumns(uiState.gridColumns)
     }
+    val hasSelection = uiState.selectedIds.isNotEmpty()
 
-    LaunchedEffect(uiState.selectedIds.isNotEmpty()) {
-        if (uiState.selectedIds.isNotEmpty()) showGridMenu = false
+    LaunchedEffect(hasSelection) {
+        if (hasSelection) showGridMenu = false
     }
 
     LaunchedEffect(uiState.gridColumns) {
@@ -136,7 +142,7 @@ fun GalleryScreen(
             TopAppBar(
                 title = { Text(stringResource(R.string.app_name)) },
                 actions = {
-                    if (uiState.selectedIds.isNotEmpty()) {
+                    if (hasSelection) {
                         TextButton(onClick = onClearSelection) {
                             Text(stringResource(R.string.action_cancel_count, uiState.selectedIds.size))
                         }
@@ -240,7 +246,7 @@ fun GalleryScreen(
                         label = { Text(stringResource(R.string.bucket_all)) }
                     )
                 }
-                items(uiState.buckets, key = { it }) { bucket ->
+                items(uiState.buckets, key = { "bucket_$it" }) { bucket ->
                     FilterChip(
                         selected = uiState.selectedBucket == bucket,
                         onClick = { onSelectBucket(bucket) },
@@ -249,102 +255,13 @@ fun GalleryScreen(
                 }
             }
 
-            val progress = uiState.syncProgress
-            if (progress.isRunning) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        val progressLabel = if (progress.currentBytesTotal > 0L) {
-                            val pct = ((progress.currentBytesUploaded * 100L) / progress.currentBytesTotal)
-                                .coerceIn(0L, 100L)
-                                .toInt()
-                            stringResource(
-                                R.string.sync_progress_uploading_percent,
-                                progress.currentIndex,
-                                progress.totalCount,
-                                pct,
-                                progress.currentFileName
-                            )
-                        } else {
-                            stringResource(
-                                R.string.sync_progress_uploading,
-                                progress.currentIndex,
-                                progress.totalCount,
-                                progress.currentFileName
-                            )
-                        }
-                        Text(progressLabel, style = MaterialTheme.typography.bodySmall)
-                        LinearProgressIndicator(
-                            progress = { if (progress.totalCount > 0) progress.currentIndex.toFloat() / progress.totalCount else 0f },
-                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
-                        )
-                    }
-                    OutlinedButton(onClick = onStopBackup) {
-                        Text(stringResource(R.string.action_stop_backup))
-                    }
-                }
-            } else if (progress.authRequired) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.16f)),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            stringResource(R.string.sync_auth_expired_banner),
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Row {
-                            TextButton(onClick = onDismissBackupSummary) {
-                                Text(stringResource(R.string.action_close))
-                            }
-                            TextButton(onClick = onOpenSettings) {
-                                Text(stringResource(R.string.action_relogin))
-                            }
-                        }
-                    }
-                }
-            } else if (progress.stoppedByUser || progress.completedCount > 0 || progress.failedCount > 0) {
-                Card(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            stringResource(
-                                if (progress.stoppedByUser) R.string.sync_summary_stopped
-                                else R.string.sync_summary_done,
-                                progress.completedCount,
-                                progress.failedCount
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(onClick = onDismissBackupSummary) {
-                            Text(stringResource(R.string.action_close))
-                        }
-                    }
+            val pendingIds = remember(uiState.selectedIds, uiState.eligiblePendingIdSet, uiState.pendingBackupIds) {
+                if (uiState.selectedIds.isEmpty()) {
+                    uiState.pendingBackupIds
+                } else {
+                    uiState.selectedIds.filter { it in uiState.eligiblePendingIdSet }
                 }
             }
-
-            val selectedPendingIds = remember(uiState.selectedIds, uiState.items) {
-                val eligibleIds = uiState.items
-                    .filter { it.status == SyncStatus.PENDING || it.status == SyncStatus.FAILED }
-                    .map { it.media.mediaStoreId }
-                    .toSet()
-                uiState.selectedIds.filter { it in eligibleIds }
-            }
-            val pendingIds = if (uiState.selectedIds.isNotEmpty()) selectedPendingIds else uiState.pendingBackupIds
             val freeUpTargets = remember(uiState.freeUpEligibleItems, uiState.selectedIds) {
                 GalleryStateMapper.selectFreeUpTargets(uiState.freeUpEligibleItems, uiState.selectedIds)
             }
@@ -352,49 +269,28 @@ fun GalleryScreen(
                 if (uiState.selectedIds.isNotEmpty()) freeUpTargets.sumOf { it.sizeBytes } else uiState.freeUpBytes
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = {
-                        if (isSignedIn) onStartBackup(pendingIds) else onOpenSettings()
-                    },
-                    enabled = !progress.isRunning && (pendingIds.isNotEmpty() || !isSignedIn),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        painterResource(R.drawable.ic_cloud_upload),
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
+            // Isolated composable collects 250ms sync progress ticks without recomposing LazyVerticalGrid.
+            GallerySyncHeaderAndActions(
+                syncProgressFlow = syncProgressFlow,
+                isSignedIn = isSignedIn,
+                isFreeUpInProgress = uiState.isFreeUpInProgress,
+                pendingIds = pendingIds,
+                freeUpTargetsCount = freeUpTargets.size,
+                onStartBackup = {
+                    if (isSignedIn) onStartBackup(pendingIds) else onOpenSettings()
+                },
+                onStopBackup = onStopBackup,
+                onOpenFreeUpDialog = {
+                    pendingFreeUpDialog = FreeUpDialogState(
+                        items = freeUpTargets,
+                        bytes = freeUpBytes,
+                        fromSelection = hasSelection,
+                        skippedSelectedCount = (uiState.selectedIds.size - freeUpTargets.size).coerceAtLeast(0)
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        if (isSignedIn) stringResource(R.string.action_backup_count, pendingIds.size)
-                        else stringResource(R.string.action_login_opera_first)
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        pendingFreeUpDialog = FreeUpDialogState(
-                            items = freeUpTargets,
-                            bytes = freeUpBytes,
-                            fromSelection = uiState.selectedIds.isNotEmpty(),
-                            skippedSelectedCount = (uiState.selectedIds.size - freeUpTargets.size).coerceAtLeast(0)
-                        )
-                    },
-                    enabled = freeUpTargets.isNotEmpty() && !progress.isRunning
-                ) {
-                    Icon(
-                        painterResource(R.drawable.ic_delete_sweep),
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.action_free_up_count, freeUpTargets.size))
-                }
-            }
+                },
+                onDismissBackupSummary = onDismissBackupSummary,
+                onOpenSettings = onOpenSettings
+            )
 
             LazyVerticalGrid(
                 state = gridState,
@@ -443,7 +339,7 @@ fun GalleryScreen(
                             metrics = tileMetrics,
                             modifier = Modifier.animateItem(),
                             onClick = {
-                                if (uiState.selectedIds.isNotEmpty()) onToggleSelect(entry.media.mediaStoreId)
+                                if (hasSelection) onToggleSelect(entry.media.mediaStoreId)
                                 else onOpenViewer(entry.media)
                             },
                             onLongClick = { onToggleSelect(entry.media.mediaStoreId) }
@@ -455,7 +351,7 @@ fun GalleryScreen(
     }
 
     pendingFreeUpDialog?.let { dialog ->
-        val mb = String.format(Locale.US, "%.1f", dialog.bytes / (1024.0 * 1024.0))
+        val mb = String.format(Locale.forLanguageTag("id-ID"), "%.1f", dialog.bytes / (1024.0 * 1024.0))
         val message = when {
             dialog.fromSelection && dialog.skippedSelectedCount > 0 -> stringResource(
                 R.string.free_up_dialog_message_selected_skipped,
@@ -493,6 +389,152 @@ fun GalleryScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun GallerySyncHeaderAndActions(
+    syncProgressFlow: StateFlow<SyncProgress>,
+    isSignedIn: Boolean,
+    isFreeUpInProgress: Boolean,
+    pendingIds: List<Long>,
+    freeUpTargetsCount: Int,
+    onStartBackup: () -> Unit,
+    onStopBackup: () -> Unit,
+    onOpenFreeUpDialog: () -> Unit,
+    onDismissBackupSummary: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val progress by syncProgressFlow.collectAsStateWithLifecycle()
+
+    if (progress.isRunning) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                val progressLabel = if (progress.currentBytesTotal > 0L) {
+                    val pct = ((progress.currentBytesUploaded * 100L) / progress.currentBytesTotal)
+                        .coerceIn(0L, 100L)
+                        .toInt()
+                    stringResource(
+                        R.string.sync_progress_uploading_percent,
+                        progress.currentIndex,
+                        progress.totalCount,
+                        pct,
+                        progress.currentFileName
+                    )
+                } else if (progress.currentFileName.isBlank()) {
+                    stringResource(R.string.notif_preparing)
+                } else {
+                    stringResource(
+                        R.string.sync_progress_uploading,
+                        progress.currentIndex,
+                        progress.totalCount,
+                        progress.currentFileName
+                    )
+                }
+                Text(progressLabel, style = MaterialTheme.typography.bodySmall)
+                if (progress.totalCount > 0) {
+                    LinearProgressIndicator(
+                        progress = { progress.currentIndex.toFloat() / progress.totalCount },
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+                    )
+                }
+            }
+            OutlinedButton(onClick = onStopBackup) {
+                Text(stringResource(R.string.action_stop_backup))
+            }
+        }
+    } else if (progress.authRequired) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.16f)),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    stringResource(R.string.sync_auth_expired_banner),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f)
+                )
+                Row {
+                    TextButton(onClick = onDismissBackupSummary) {
+                        Text(stringResource(R.string.action_close))
+                    }
+                    TextButton(onClick = onOpenSettings) {
+                        Text(stringResource(R.string.action_relogin))
+                    }
+                }
+            }
+        }
+    } else if (progress.stoppedByUser || progress.completedCount > 0 || progress.failedCount > 0) {
+        Card(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    stringResource(
+                        if (progress.stoppedByUser) R.string.sync_summary_stopped
+                        else R.string.sync_summary_done,
+                        progress.completedCount,
+                        progress.failedCount
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onDismissBackupSummary) {
+                    Text(stringResource(R.string.action_close))
+                }
+            }
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Button(
+            onClick = onStartBackup,
+            enabled = !progress.isRunning && !isFreeUpInProgress && (pendingIds.isNotEmpty() || !isSignedIn),
+            modifier = Modifier.weight(1f)
+        ) {
+            Icon(
+                painterResource(R.drawable.ic_cloud_upload),
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (isSignedIn) stringResource(R.string.action_backup_count, pendingIds.size)
+                else stringResource(R.string.action_login_opera_first)
+            )
+        }
+
+        OutlinedButton(
+            onClick = onOpenFreeUpDialog,
+            enabled = freeUpTargetsCount > 0 && !progress.isRunning && !isFreeUpInProgress
+        ) {
+            Icon(
+                painterResource(R.drawable.ic_delete_sweep),
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(stringResource(R.string.action_free_up_count, freeUpTargetsCount))
+        }
     }
 }
 

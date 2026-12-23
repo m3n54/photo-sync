@@ -114,43 +114,43 @@ data class GridTileMetrics(
     companion object {
         fun forColumns(columns: Int): GridTileMetrics =
             when (columns.coerceIn(SyncSettings.MIN_GRID_COLUMNS, SyncSettings.MAX_GRID_COLUMNS)) {
-            2 -> GridTileMetrics(
-                spacing = 6.dp,
-                cornerRadius = 8.dp,
-                selectionBorder = 3.dp,
-                playIconSize = 40.dp,
-                statusBadgeSize = 22.dp,
-                statusBadgePadding = 6.dp,
-                spinnerSize = 18.dp
-            )
-            3 -> GridTileMetrics(
-                spacing = 4.dp,
-                cornerRadius = 6.dp,
-                selectionBorder = 3.dp,
-                playIconSize = 32.dp,
-                statusBadgeSize = 18.dp,
-                statusBadgePadding = 4.dp,
-                spinnerSize = 14.dp
-            )
-            4 -> GridTileMetrics(
-                spacing = 3.dp,
-                cornerRadius = 4.dp,
-                selectionBorder = 2.dp,
-                playIconSize = 24.dp,
-                statusBadgeSize = 15.dp,
-                statusBadgePadding = 3.dp,
-                spinnerSize = 12.dp
-            )
-            else -> GridTileMetrics(
-                spacing = 2.dp,
-                cornerRadius = 2.dp,
-                selectionBorder = 2.dp,
-                playIconSize = 20.dp,
-                statusBadgeSize = 13.dp,
-                statusBadgePadding = 2.dp,
-                spinnerSize = 10.dp
-            )
-        }
+                2 -> GridTileMetrics(
+                    spacing = 6.dp,
+                    cornerRadius = 8.dp,
+                    selectionBorder = 3.dp,
+                    playIconSize = 40.dp,
+                    statusBadgeSize = 22.dp,
+                    statusBadgePadding = 6.dp,
+                    spinnerSize = 18.dp
+                )
+                3 -> GridTileMetrics(
+                    spacing = 4.dp,
+                    cornerRadius = 6.dp,
+                    selectionBorder = 3.dp,
+                    playIconSize = 32.dp,
+                    statusBadgeSize = 18.dp,
+                    statusBadgePadding = 4.dp,
+                    spinnerSize = 14.dp
+                )
+                4 -> GridTileMetrics(
+                    spacing = 3.dp,
+                    cornerRadius = 4.dp,
+                    selectionBorder = 2.dp,
+                    playIconSize = 24.dp,
+                    statusBadgeSize = 15.dp,
+                    statusBadgePadding = 3.dp,
+                    spinnerSize = 12.dp
+                )
+                else -> GridTileMetrics(
+                    spacing = 2.dp,
+                    cornerRadius = 2.dp,
+                    selectionBorder = 2.dp,
+                    playIconSize = 20.dp,
+                    statusBadgeSize = 13.dp,
+                    statusBadgePadding = 2.dp,
+                    spinnerSize = 10.dp
+                )
+            }
     }
 }
 
@@ -174,17 +174,23 @@ fun Modifier.galleryPinchToResizeGrid(
             awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             var pinchState = GridPinchState()
             var isPinching = false
+            var hadPinch = false
+            var gestureColumns = latestColumns
 
             do {
                 val event = awaitPointerEvent(pass = PointerEventPass.Initial)
                 val pressedCount = event.changes.count { it.pressed }
                 if (pressedCount >= 2) {
+                    if (!isPinching && !hadPinch) {
+                        gestureColumns = latestColumns
+                    }
                     isPinching = true
+                    hadPinch = true
                     val zoomChange = event.calculateZoom()
                     if (zoomChange != 1f) {
                         val result = GridPinchMath.onZoomDelta(
                             state = pinchState,
-                            currentColumns = latestColumns,
+                            currentColumns = gestureColumns,
                             zoomChange = zoomChange,
                             minColumns = minColumns,
                             maxColumns = maxColumns
@@ -192,7 +198,8 @@ fun Modifier.galleryPinchToResizeGrid(
                         pinchState = result.nextState
                         latestOnPreviewScaleChanged(result.previewScale)
                         val updated = result.newColumns
-                        if (updated != null && updated != latestColumns) {
+                        if (updated != null && updated != gestureColumns) {
+                            gestureColumns = updated
                             latestOnColumnsChanged(updated)
                         }
                     }
@@ -201,10 +208,13 @@ fun Modifier.galleryPinchToResizeGrid(
                     pinchState = GridPinchState()
                     isPinching = false
                     latestOnPreviewScaleChanged(1f)
+                    event.changes.forEach { it.consume() }
+                } else if (hadPinch) {
+                    event.changes.forEach { it.consume() }
                 }
             } while (event.changes.any { it.pressed })
 
-            if (isPinching) {
+            if (isPinching || hadPinch) {
                 latestOnPreviewScaleChanged(1f)
             }
         }

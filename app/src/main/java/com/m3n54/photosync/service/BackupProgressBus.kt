@@ -27,13 +27,29 @@ object BackupProgressBus {
 
     fun isStopRequested(): Boolean = stopRequested.get()
 
-    fun tryAcquire(): Boolean = synchronized(lock) {
+    fun tryAcquire(): Boolean = tryAcquireGeneration() != null
+
+    fun tryAcquireGeneration(): Long? = acquireLocked(markRunning = false, initialTotalCount = 0)
+
+    fun tryAcquireForBackup(initialTotalCount: Int = 0): Long? =
+        acquireLocked(markRunning = true, initialTotalCount = initialTotalCount)
+
+    private fun acquireLocked(markRunning: Boolean, initialTotalCount: Int): Long? = synchronized(lock) {
         val acquired = active.compareAndSet(false, true)
         if (acquired) {
             stopRequested.set(false)
             activeFlow.value = true
+            val gen = generation.incrementAndGet()
+            if (markRunning) {
+                _progress.value = SyncProgress(
+                    isRunning = true,
+                    totalCount = initialTotalCount.coerceAtLeast(0)
+                )
+            }
+            gen
+        } else {
+            null
         }
-        acquired
     }
 
     fun registerStopTarget(job: Job) {
@@ -99,12 +115,25 @@ object BackupProgressBus {
     }
 
     fun update(value: SyncProgress) {
-        _progress.value = value
+        synchronized(lock) {
+            _progress.value = value
+        }
+    }
+
+    fun updateIfGeneration(expectedGeneration: Long, value: SyncProgress): Boolean = synchronized(lock) {
+        if (generation.get() == expectedGeneration) {
+            _progress.value = value
+            true
+        } else {
+            false
+        }
     }
 
     fun clearSummary() {
-        if (!_progress.value.isRunning) {
-            _progress.value = SyncProgress()
+        synchronized(lock) {
+            _progress.update { current ->
+                if (!current.isRunning) SyncProgress() else current
+            }
         }
     }
 

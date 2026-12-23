@@ -10,16 +10,18 @@ import android.content.pm.ResolveInfo
 import android.content.pm.ServiceInfo
 import android.content.pm.Signature
 import android.net.Uri
-import android.util.Base64
 import androidx.browser.customtabs.CustomTabsService
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.testing.WorkManagerTestInitHelper
+import com.m3n54.photosync.InMemoryAuthStore
+import com.m3n54.photosync.LoopbackTokenEndpointPolicy
+import com.m3n54.photosync.LoopbackUpdateUrlPolicy
 import com.m3n54.photosync.R
-import com.m3n54.photosync.auth.EncryptedAuthStore
 import com.m3n54.photosync.auth.GoogleAuthManager
+import com.m3n54.photosync.buildTestIdToken
 import com.m3n54.photosync.data.local.FolderAlbumEntity
 import com.m3n54.photosync.data.local.SyncDatabase
 import com.m3n54.photosync.data.local.SyncPreferencesStore
@@ -31,6 +33,7 @@ import com.m3n54.photosync.data.remote.AppUpdateClient
 import com.m3n54.photosync.data.update.ApkInstallerHelper
 import com.m3n54.photosync.domain.SyncProgress
 import com.m3n54.photosync.service.BackupProgressBus
+import com.m3n54.photosync.sha256Hex
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -51,8 +54,10 @@ import net.openid.appauth.ResponseTypeValues
 import net.openid.appauth.TokenRequest
 import net.openid.appauth.TokenResponse
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -96,8 +101,14 @@ class SettingsViewModelTest {
     }
 
     private fun buildVm(): Pair<SettingsViewModel, GoogleAuthManager> {
-        val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
-        val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
+        val store = InMemoryAuthStore()
+        val auth = GoogleAuthManager(
+            context = app,
+            authStore = store,
+            httpClient = OkHttpClient(),
+            ioDispatcher = dispatcher,
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
         val vm = SettingsViewModel(
             appContext = app,
             authManager = auth,
@@ -105,17 +116,50 @@ class SettingsViewModelTest {
             syncItemDao = db.syncItemDao(),
             folderAlbumDao = db.folderAlbumDao(),
             prefsStore = SyncPreferencesStore.getInstance(app),
-            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
             progressBus = BackupProgressBus,
             ioDispatcher = dispatcher
         )
         return vm to auth
     }
 
+    private fun releaseJsonWithSha(
+        tag: String,
+        name: String,
+        body: String,
+        apkName: String,
+        apkUrl: String,
+        apkSize: Int,
+        shaUrl: String
+    ): String = """
+        {
+          "tag_name": "$tag",
+          "name": "$name",
+          "body": "$body",
+          "html_url": "https://github.com/m3n54/photo-sync/releases/tag/$tag",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "$apkName.sha256",
+              "browser_download_url": "$shaUrl",
+              "size": 90,
+              "content_type": "text/plain"
+            },
+            {
+              "name": "$apkName",
+              "browser_download_url": "$apkUrl",
+              "size": $apkSize,
+              "content_type": "application/vnd.android.package-archive"
+            }
+          ]
+        }
+    """.trimIndent()
+
     @Test
     fun resetSyncHistoryIsBlockedWhileSyncActiveAndWipesDbWhenIdle() = runTest {
         db.syncItemDao().upsert(
-            SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L)
+            SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L, "sha-1")
         )
         db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "a1", "Camera", 1L))
 
@@ -128,13 +172,14 @@ class SettingsViewModelTest {
         vm.resetSyncHistory()
         assertEquals(0, db.syncItemDao().getAll().size)
         assertEquals(null, db.folderAlbumDao().getByBucket("Camera"))
+        vm.viewModelScope.cancel()
         auth.dispose()
     }
 
     @Test
     fun signOutWipesLocalSyncTablesAndAuthState() = runTest {
         db.syncItemDao().upsert(
-            SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L)
+            SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L, "sha-1")
         )
         db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "a1", "Camera", 1L))
 
@@ -144,18 +189,19 @@ class SettingsViewModelTest {
         assertFalse(vm.uiState.value.isSignedIn)
         assertEquals(0, db.syncItemDao().getAll().size)
         assertEquals(null, db.folderAlbumDao().getByBucket("Camera"))
+        vm.viewModelScope.cancel()
         auth.dispose()
     }
 
     @Test
-    fun signOutWipesDbAndProgressBeforeRevokeEvenWhenRevokeFailsAndScopeIsCancelled() = runTest {
+    fun signOutWipesDbAndProgressBeforeRevokeEvenWhenRevokeFailsAndScopeIsCancelled() = runBlocking {
         db.syncItemDao().upsert(
-            SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L)
+            SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L, "sha-1")
         )
         db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "a1", "Camera", 1L))
         BackupProgressBus.update(SyncProgress(isRunning = false, completedCount = 3, totalCount = 3))
 
-        val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+        val store = InMemoryAuthStore()
         val serviceConfig = AuthorizationServiceConfiguration(
             Uri.parse("https://accounts.google.com/o/oauth2/v2/auth"),
             Uri.parse("https://oauth2.googleapis.com/token")
@@ -184,6 +230,7 @@ class SettingsViewModelTest {
         store.saveUserEmail("old@example.com")
         store.saveAccountSub("sub-old")
 
+        val revokeAttempted = CompletableDeferred<Unit>()
         var dbCountAtRevokeCall = -1
         var albumAtRevokeCall: FolderAlbumEntity? = FolderAlbumEntity("stub", "stub", "stub", 0L)
         var progressAtRevokeCall: SyncProgress? = null
@@ -197,6 +244,7 @@ class SettingsViewModelTest {
                 }
                 progressAtRevokeCall = BackupProgressBus.progress.value
                 vmRef.viewModelScope.cancel()
+                revokeAttempted.complete(Unit)
                 throw IOException("offline during revoke")
             }
             .build()
@@ -209,7 +257,7 @@ class SettingsViewModelTest {
             syncItemDao = db.syncItemDao(),
             folderAlbumDao = db.folderAlbumDao(),
             prefsStore = SyncPreferencesStore.getInstance(app),
-            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
             progressBus = BackupProgressBus,
             ioDispatcher = dispatcher
         )
@@ -217,6 +265,7 @@ class SettingsViewModelTest {
         assertTrue(vm.uiState.value.isSignedIn)
 
         vm.signOut()
+        withTimeout(5_000L) { revokeAttempted.await() }
 
         assertEquals(0, dbCountAtRevokeCall)
         assertNull(albumAtRevokeCall)
@@ -229,48 +278,11 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun handleAuthResponseWithAccountChangedWipesDbAndProgress() = runTest {
+    fun handleAuthResponseWithAccountChangedWipesDbBeforePublishingNewAccountSession() = runBlocking {
         val server = MockWebServer()
         server.start()
         try {
             val baseUrl = server.url("/").toString().trimEnd('/')
-            val payloadJson = """{"sub":"sub-new","email":"new@example.com"}"""
-            val payloadB64 = Base64.encodeToString(
-                payloadJson.toByteArray(),
-                Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
-            )
-            val idToken = "eyJhbGciOiJub25lIn0.$payloadB64.sig"
-            server.enqueue(
-                MockResponse()
-                    .setResponseCode(200)
-                    .addHeader("Content-Type", "application/json")
-                    .setBody(
-                        """{"access_token":"new-at","refresh_token":"new-rt","token_type":"Bearer","expires_in":3600,"id_token":"$idToken"}"""
-                    )
-            )
-
-            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
-            store.saveAccountSub("sub-old")
-            store.saveUserEmail("old@example.com")
-            db.syncItemDao().upsert(
-                SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L)
-            )
-            db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "a1", "Camera", 1L))
-            BackupProgressBus.update(SyncProgress(isRunning = false, completedCount = 2, totalCount = 2))
-
-            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
-            val vm = SettingsViewModel(
-                appContext = app,
-                authManager = auth,
-                authStore = store,
-                syncItemDao = db.syncItemDao(),
-                folderAlbumDao = db.folderAlbumDao(),
-                prefsStore = SyncPreferencesStore.getInstance(app),
-                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
-                progressBus = BackupProgressBus,
-                ioDispatcher = dispatcher
-            )
-
             val serviceConfig = AuthorizationServiceConfiguration(
                 Uri.parse("$baseUrl/auth"),
                 Uri.parse("$baseUrl/token")
@@ -282,14 +294,61 @@ class SettingsViewModelTest {
                 Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect")
             ).build()
             val authResp = AuthorizationResponse.Builder(authReq).setAuthorizationCode("code-2").build()
+            val idToken = buildTestIdToken(
+                sub = "sub-new",
+                email = "new@example.com",
+                aud = "123-abc.apps.googleusercontent.com",
+                nonce = authReq.nonce
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Content-Type", "application/json")
+                    .setBody(
+                        """{"access_token":"new-at","refresh_token":"new-rt","token_type":"Bearer","expires_in":3600,"id_token":"$idToken"}"""
+                    )
+            )
+
+            val store = InMemoryAuthStore()
+            store.saveAccountSub("sub-old")
+            store.saveUserEmail("old@example.com")
+            db.syncItemDao().upsert(
+                SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L, "sha-1")
+            )
+            db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "a1", "Camera", 1L))
+            BackupProgressBus.update(SyncProgress(isRunning = false, completedCount = 2, totalCount = 2))
+
+            val auth = GoogleAuthManager(
+                context = app,
+                authStore = store,
+                httpClient = OkHttpClient(),
+                ioDispatcher = dispatcher,
+                tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+            )
+            val vm = SettingsViewModel(
+                appContext = app,
+                authManager = auth,
+                authStore = store,
+                syncItemDao = db.syncItemDao(),
+                folderAlbumDao = db.folderAlbumDao(),
+                prefsStore = SyncPreferencesStore.getInstance(app),
+                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
+                progressBus = BackupProgressBus,
+                ioDispatcher = dispatcher
+            )
 
             vm.handleAuthResponse(authResp.toIntent())
+            withTimeout(5_000L) {
+                vm.uiState.first { it.statusMessage != null }
+            }
 
             assertTrue(vm.uiState.value.isSignedIn)
             assertEquals("new@example.com", vm.uiState.value.email)
             assertEquals(0, db.syncItemDao().getAll().size)
             assertNull(db.folderAlbumDao().getByBucket("Camera"))
+            assertFalse(store.hasPendingAccountDbWipe())
             assertEquals(SyncProgress(), BackupProgressBus.progress.value)
+            vm.viewModelScope.cancel()
             auth.dispose()
         } finally {
             server.shutdown()
@@ -366,54 +425,34 @@ class SettingsViewModelTest {
         vm.refreshSession()
 
         assertEquals("Opera", vm.uiState.value.resolvedBrowserName)
+        vm.viewModelScope.cancel()
         auth.dispose()
     }
 
     @Test
-    fun checkForUpdatesReportsAvailableDownloadsAndTransitionsToReadyToInstall() = runTest {
+    fun checkForUpdatesReportsAvailableDownloadsAndTransitionsToReadyToInstall() = runBlocking {
         val server = MockWebServer()
         server.start()
         try {
             val apkBytes = byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(512) { 1 }
             val apkUrl = server.url("/download/photo-sync.apk").toString()
+            val shaUrl = server.url("/download/photo-sync.apk.sha256").toString()
             server.enqueue(
-                MockResponse()
-                    .setResponseCode(200)
-                    .setBody(
-                        """
-                        {
-                          "tag_name": "v9.0.0",
-                          "name": "Photo Sync v9.0.0",
-                          "body": "Perbaikan performa",
-                          "html_url": "https://github.com/m3n54/photo-sync/releases/tag/v9.0.0",
-                          "draft": false,
-                          "prerelease": false,
-                          "assets": [
-                            {
-                              "name": "photo-sync.apk",
-                              "browser_download_url": "$apkUrl",
-                              "size": ${apkBytes.size},
-                              "content_type": "application/vnd.android.package-archive"
-                            }
-                          ]
-                        }
-                        """.trimIndent()
-                    )
+                MockResponse().setResponseCode(200).setBody(
+                    releaseJsonWithSha("v9.0.0", "Photo Sync v9.0.0", "Perbaikan performa", "photo-sync.apk", apkUrl, apkBytes.size, shaUrl)
+                )
             )
-            server.enqueue(
-                MockResponse()
-                    .setResponseCode(200)
-                    .setBody(Buffer().write(apkBytes))
-            )
+            server.enqueue(MockResponse().setResponseCode(200).setBody("${sha256Hex(apkBytes)}  photo-sync.apk\n"))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(apkBytes)))
 
             val updateClient = AppUpdateClient(
                 httpClient = OkHttpClient(),
                 latestReleaseUrl = server.url("/latest").toString(),
                 currentVersionName = "1.0.0",
                 ioDispatcher = dispatcher,
-                allowHttpForTest = true
+                urlPolicy = LoopbackUpdateUrlPolicy
             )
-            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            val store = InMemoryAuthStore()
             val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
             val vm = SettingsViewModel(
                 appContext = app,
@@ -422,19 +461,23 @@ class SettingsViewModelTest {
                 syncItemDao = db.syncItemDao(),
                 folderAlbumDao = db.folderAlbumDao(),
                 prefsStore = SyncPreferencesStore.getInstance(app),
-                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
                 progressBus = BackupProgressBus,
                 appUpdateClient = updateClient,
                 ioDispatcher = dispatcher
             )
 
             vm.checkForUpdates()
-            val available = vm.uiState.value.updateState
+            val available = withTimeout(5_000L) {
+                vm.uiState.first { it.updateState !is AppUpdateState.Checking }.updateState
+            }
             assertTrue(available is AppUpdateState.Available)
             assertEquals("v9.0.0", (available as AppUpdateState.Available).info.versionTag)
 
             vm.downloadUpdate()
-            val ready = vm.uiState.value.updateState
+            val ready = withTimeout(5_000L) {
+                vm.uiState.first { it.updateState is AppUpdateState.ReadyToInstall }.updateState
+            }
             assertTrue(ready is AppUpdateState.ReadyToInstall)
             val readyFile = (ready as AppUpdateState.ReadyToInstall).apkFile
             assertEquals(ApkInstallerHelper.targetApkFile(app).canonicalPath, readyFile.canonicalPath)
@@ -442,6 +485,7 @@ class SettingsViewModelTest {
 
             vm.dismissUpdateDialog()
             assertEquals(AppUpdateState.Idle, vm.uiState.value.updateState)
+            vm.viewModelScope.cancel()
             auth.dispose()
         } finally {
             server.shutdown()
@@ -449,7 +493,7 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun checkForUpdatesHandlesNetworkErrorCleanly() = runTest {
+    fun checkForUpdatesHandlesNetworkErrorCleanly() = runBlocking {
         val server = MockWebServer()
         server.start()
         try {
@@ -459,9 +503,9 @@ class SettingsViewModelTest {
                 latestReleaseUrl = server.url("/latest").toString(),
                 currentVersionName = "1.0.0",
                 ioDispatcher = dispatcher,
-                allowHttpForTest = true
+                urlPolicy = LoopbackUpdateUrlPolicy
             )
-            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            val store = InMemoryAuthStore()
             val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
             val vm = SettingsViewModel(
                 appContext = app,
@@ -470,14 +514,18 @@ class SettingsViewModelTest {
                 syncItemDao = db.syncItemDao(),
                 folderAlbumDao = db.folderAlbumDao(),
                 prefsStore = SyncPreferencesStore.getInstance(app),
-                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
                 progressBus = BackupProgressBus,
                 appUpdateClient = updateClient,
                 ioDispatcher = dispatcher
             )
 
             vm.checkForUpdates()
-            assertTrue(vm.uiState.value.updateState is AppUpdateState.Error)
+            val finalState = withTimeout(5_000L) {
+                vm.uiState.first { it.updateState !is AppUpdateState.Checking }.updateState
+            }
+            assertTrue(finalState is AppUpdateState.Error)
+            vm.viewModelScope.cancel()
             auth.dispose()
         } finally {
             server.shutdown()
@@ -485,7 +533,7 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun unexpectedIoExceptionMapsToGenericIndonesianMessageWithoutLeakingDetails() = runTest {
+    fun unexpectedIoExceptionMapsToGenericIndonesianMessageWithoutLeakingDetails() = runBlocking {
         val rawDetail = "internal-host.local:5432"
         val failingClient = OkHttpClient.Builder()
             .addInterceptor { throw IOException(rawDetail) }
@@ -496,7 +544,7 @@ class SettingsViewModelTest {
             currentVersionName = "1.0.0",
             ioDispatcher = dispatcher
         )
-        val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+        val store = InMemoryAuthStore()
         val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
         val vm = SettingsViewModel(
             appContext = app,
@@ -505,64 +553,46 @@ class SettingsViewModelTest {
             syncItemDao = db.syncItemDao(),
             folderAlbumDao = db.folderAlbumDao(),
             prefsStore = SyncPreferencesStore.getInstance(app),
-            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
             progressBus = BackupProgressBus,
             appUpdateClient = updateClient,
             ioDispatcher = dispatcher
         )
 
         vm.checkForUpdates()
-        val errorState = vm.uiState.value.updateState as AppUpdateState.Error
+        val errorState = withTimeout(5_000L) {
+            vm.uiState.first { it.updateState !is AppUpdateState.Checking }.updateState
+        } as AppUpdateState.Error
         assertEquals(app.getString(R.string.settings_update_check_failed), errorState.message)
         assertFalse(errorState.message.contains(rawDetail))
+        vm.viewModelScope.cancel()
         auth.dispose()
     }
 
     @Test
-    fun installMessagesPopulateReadyToInstallStateInsideDialog() = runTest {
+    fun installMessagesPopulateReadyToInstallStateInsideDialog() = runBlocking {
         val server = MockWebServer()
         server.start()
         try {
             val apkBytes = byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(256) { 2 }
             val apkUrl = server.url("/download/photo-sync.apk").toString()
+            val shaUrl = server.url("/download/photo-sync.apk.sha256").toString()
             server.enqueue(
-                MockResponse()
-                    .setResponseCode(200)
-                    .setBody(
-                        """
-                        {
-                          "tag_name": "v9.1.0",
-                          "name": "Photo Sync v9.1.0",
-                          "body": "Catatan",
-                          "html_url": "https://github.com/m3n54/photo-sync/releases/tag/v9.1.0",
-                          "draft": false,
-                          "prerelease": false,
-                          "assets": [
-                            {
-                              "name": "photo-sync.apk",
-                              "browser_download_url": "$apkUrl",
-                              "size": ${apkBytes.size},
-                              "content_type": "application/vnd.android.package-archive"
-                            }
-                          ]
-                        }
-                        """.trimIndent()
-                    )
+                MockResponse().setResponseCode(200).setBody(
+                    releaseJsonWithSha("v9.1.0", "Photo Sync v9.1.0", "Catatan", "photo-sync.apk", apkUrl, apkBytes.size, shaUrl)
+                )
             )
-            server.enqueue(
-                MockResponse()
-                    .setResponseCode(200)
-                    .setBody(Buffer().write(apkBytes))
-            )
+            server.enqueue(MockResponse().setResponseCode(200).setBody("${sha256Hex(apkBytes)}  photo-sync.apk\n"))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(apkBytes)))
 
             val updateClient = AppUpdateClient(
                 httpClient = OkHttpClient(),
                 latestReleaseUrl = server.url("/latest").toString(),
                 currentVersionName = "1.0.0",
                 ioDispatcher = dispatcher,
-                allowHttpForTest = true
+                urlPolicy = LoopbackUpdateUrlPolicy
             )
-            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            val store = InMemoryAuthStore()
             val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
             val vm = SettingsViewModel(
                 appContext = app,
@@ -571,14 +601,20 @@ class SettingsViewModelTest {
                 syncItemDao = db.syncItemDao(),
                 folderAlbumDao = db.folderAlbumDao(),
                 prefsStore = SyncPreferencesStore.getInstance(app),
-                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
                 progressBus = BackupProgressBus,
                 appUpdateClient = updateClient,
                 ioDispatcher = dispatcher
             )
 
             vm.checkForUpdates()
+            withTimeout(5_000L) {
+                vm.uiState.first { it.updateState is AppUpdateState.Available }
+            }
             vm.downloadUpdate()
+            withTimeout(5_000L) {
+                vm.uiState.first { it.updateState is AppUpdateState.ReadyToInstall }
+            }
             assertTrue(vm.uiState.value.updateState is AppUpdateState.ReadyToInstall)
             assertNull((vm.uiState.value.updateState as AppUpdateState.ReadyToInstall).installMessage)
 
@@ -590,6 +626,7 @@ class SettingsViewModelTest {
             vm.notifyInstallError("Gagal membuka installer.")
             val afterErr = vm.uiState.value.updateState as AppUpdateState.ReadyToInstall
             assertEquals("Gagal membuka installer.", afterErr.installMessage)
+            vm.viewModelScope.cancel()
             auth.dispose()
         } finally {
             server.shutdown()
@@ -603,30 +640,13 @@ class SettingsViewModelTest {
         try {
             val chunk = byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(64 * 1024) { 1 }
             val apkUrl = server.url("/download/slow.apk").toString()
+            val shaUrl = server.url("/download/slow.apk.sha256").toString()
             server.enqueue(
-                MockResponse()
-                    .setResponseCode(200)
-                    .setBody(
-                        """
-                        {
-                          "tag_name": "v9.2.0",
-                          "name": "Photo Sync v9.2.0",
-                          "body": "Slow download",
-                          "html_url": "https://github.com/m3n54/photo-sync/releases/tag/v9.2.0",
-                          "draft": false,
-                          "prerelease": false,
-                          "assets": [
-                            {
-                              "name": "slow.apk",
-                              "browser_download_url": "$apkUrl",
-                              "size": ${chunk.size},
-                              "content_type": "application/vnd.android.package-archive"
-                            }
-                          ]
-                        }
-                        """.trimIndent()
-                    )
+                MockResponse().setResponseCode(200).setBody(
+                    releaseJsonWithSha("v9.2.0", "Photo Sync v9.2.0", "Slow download", "slow.apk", apkUrl, chunk.size, shaUrl)
+                )
             )
+            server.enqueue(MockResponse().setResponseCode(200).setBody("${sha256Hex(chunk)}  slow.apk\n"))
             server.enqueue(
                 MockResponse()
                     .setResponseCode(200)
@@ -648,9 +668,9 @@ class SettingsViewModelTest {
                 latestReleaseUrl = server.url("/latest").toString(),
                 currentVersionName = "1.0.0",
                 ioDispatcher = Dispatchers.IO,
-                allowHttpForTest = true
+                urlPolicy = LoopbackUpdateUrlPolicy
             )
-            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            val store = InMemoryAuthStore()
             val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
             val vm = SettingsViewModel(
                 appContext = app,
@@ -659,7 +679,7 @@ class SettingsViewModelTest {
                 syncItemDao = db.syncItemDao(),
                 folderAlbumDao = db.folderAlbumDao(),
                 prefsStore = SyncPreferencesStore.getInstance(app),
-                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
                 progressBus = BackupProgressBus,
                 appUpdateClient = updateClient,
                 ioDispatcher = dispatcher
@@ -679,6 +699,7 @@ class SettingsViewModelTest {
             val afterCancel = vm.uiState.value.updateState
             assertTrue(afterCancel is AppUpdateState.Available)
             assertEquals("v9.2.0", (afterCancel as AppUpdateState.Available).info.versionTag)
+            vm.viewModelScope.cancel()
             auth.dispose()
         } finally {
             server.shutdown()
@@ -692,44 +713,22 @@ class SettingsViewModelTest {
         try {
             val chunk = byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(64 * 1024) { 1 }
             val apkUrl = server.url("/download/retry.apk").toString()
-            server.enqueue(
-                MockResponse()
-                    .setResponseCode(200)
-                    .setBody(
-                        """
-                        {
-                          "tag_name": "v9.3.0",
-                          "name": "Photo Sync v9.3.0",
-                          "body": "Retry test",
-                          "html_url": "https://github.com/m3n54/photo-sync/releases/tag/v9.3.0",
-                          "draft": false,
-                          "prerelease": false,
-                          "assets": [
-                            {
-                              "name": "retry.apk",
-                              "browser_download_url": "$apkUrl",
-                              "size": ${chunk.size},
-                              "content_type": "application/vnd.android.package-archive"
-                            }
-                          ]
-                        }
-                        """.trimIndent()
-                    )
-            )
-            // First attempt stalls so cancellation hits mid-flight
-            server.enqueue(
-                MockResponse()
-                    .setResponseCode(200)
-                    .setBody(Buffer().write(chunk))
-                    .throttleBody(1024L, 500L, TimeUnit.MILLISECONDS)
-            )
-            // Second attempt also stalls so we can observe it stays Downloading
-            server.enqueue(
-                MockResponse()
-                    .setResponseCode(200)
-                    .setBody(Buffer().write(chunk))
-                    .throttleBody(1024L, 500L, TimeUnit.MILLISECONDS)
-            )
+            val shaUrl = server.url("/download/retry.apk.sha256").toString()
+            val shaBody = "${sha256Hex(chunk)}  retry.apk\n"
+            val releaseJson = releaseJsonWithSha("v9.3.0", "Photo Sync v9.3.0", "Retry test", "retry.apk", apkUrl, chunk.size, shaUrl)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    return when (request.path) {
+                        "/latest" -> MockResponse().setResponseCode(200).setBody(releaseJson)
+                        "/download/retry.apk.sha256" -> MockResponse().setResponseCode(200).setBody(shaBody)
+                        "/download/retry.apk" -> MockResponse()
+                            .setResponseCode(200)
+                            .setBody(Buffer().write(chunk))
+                            .throttleBody(1024L, 500L, TimeUnit.MILLISECONDS)
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
 
             val firstStarted = CompletableDeferred<Unit>()
             val secondStarted = CompletableDeferred<Unit>()
@@ -749,9 +748,9 @@ class SettingsViewModelTest {
                 latestReleaseUrl = server.url("/latest").toString(),
                 currentVersionName = "1.0.0",
                 ioDispatcher = Dispatchers.IO,
-                allowHttpForTest = true
+                urlPolicy = LoopbackUpdateUrlPolicy
             )
-            val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+            val store = InMemoryAuthStore()
             val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
             try {
                 val vm = SettingsViewModel(
@@ -761,7 +760,7 @@ class SettingsViewModelTest {
                     syncItemDao = db.syncItemDao(),
                     folderAlbumDao = db.folderAlbumDao(),
                     prefsStore = SyncPreferencesStore.getInstance(app),
-                    mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver)),
+                    mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
                     progressBus = BackupProgressBus,
                     appUpdateClient = updateClient,
                     ioDispatcher = dispatcher
@@ -776,20 +775,73 @@ class SettingsViewModelTest {
                 withTimeout(5_000L) { firstStarted.await() }
                 assertTrue(vm.uiState.value.updateState is AppUpdateState.Downloading)
 
-                // Cancel job1 and immediately launch job2
                 vm.cancelDownload()
                 vm.downloadUpdate()
                 withTimeout(5_000L) { secondStarted.await() }
 
-                // Give job1 a brief moment to unwind and confirm job2 stays Downloading
                 kotlinx.coroutines.delay(150L)
                 assertTrue(vm.uiState.value.updateState is AppUpdateState.Downloading)
                 vm.cancelDownload()
+                vm.viewModelScope.cancel()
             } finally {
                 auth.dispose()
             }
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun checkForUpdatesHandles404NoReleasePublishedWithoutError() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(MockResponse().setResponseCode(404))
+            server.enqueue(MockResponse().setResponseCode(200).setBody("[]"))
+            val updateClient = AppUpdateClient(
+                httpClient = OkHttpClient(),
+                latestReleaseUrl = server.url("/repos/m3n54/photo-sync/releases/latest").toString(),
+                currentVersionName = "1.0.0",
+                ioDispatcher = dispatcher,
+                urlPolicy = LoopbackUpdateUrlPolicy
+            )
+            val store = InMemoryAuthStore()
+            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
+            val vm = SettingsViewModel(
+                appContext = app,
+                authManager = auth,
+                authStore = store,
+                syncItemDao = db.syncItemDao(),
+                folderAlbumDao = db.folderAlbumDao(),
+                prefsStore = SyncPreferencesStore.getInstance(app),
+                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
+                progressBus = BackupProgressBus,
+                appUpdateClient = updateClient,
+                ioDispatcher = dispatcher
+            )
+
+            vm.checkForUpdates()
+            val resultState = withTimeout(5_000L) {
+                vm.uiState.first { it.updateState !is AppUpdateState.Checking }.updateState
+            }
+            assertEquals(AppUpdateState.NoReleasePublished("1.0.0"), resultState)
+            vm.viewModelScope.cancel()
+            auth.dispose()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun resetSyncHistoryAfterViewModelScopeCancelledDoesNotLeakBackupProgressBus() = runTest {
+        val (vm, auth) = buildVm()
+        vm.viewModelScope.cancel()
+
+        vm.resetSyncHistory()
+
+        assertFalse(BackupProgressBus.isSyncActive())
+        assertTrue(BackupProgressBus.tryAcquire())
+        BackupProgressBus.release()
+        auth.dispose()
     }
 }

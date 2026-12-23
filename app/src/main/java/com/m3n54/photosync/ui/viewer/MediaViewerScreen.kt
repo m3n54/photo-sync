@@ -64,6 +64,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.request.videoFrameMillis
 import com.m3n54.photosync.R
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.media.LocalMediaItem
@@ -76,6 +78,7 @@ fun MediaViewerScreen(
     initialMediaId: Long,
     isSignedIn: Boolean = true,
     isSyncRunning: Boolean = false,
+    isFreeUpInProgress: Boolean = false,
     onBack: () -> Unit,
     onBackupSingle: (Long) -> Unit,
     onRequireSignIn: () -> Unit = {},
@@ -90,12 +93,92 @@ fun MediaViewerScreen(
         }
     }
 
-    val startIndex = remember(initialMediaId, items.isEmpty()) {
+    if (items.isEmpty()) {
+        Scaffold(
+            containerColor = Color.Black,
+            topBar = {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Black.copy(alpha = 0.6f)),
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = stringResource(R.string.action_back),
+                                tint = Color.White
+                            )
+                        }
+                    },
+                    title = { Text("", color = Color.White) }
+                )
+            }
+        ) { padding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+            )
+        }
+        return
+    }
+
+    val startIndex = remember(initialMediaId) {
         items.indexOfFirst { it.media.mediaStoreId == initialMediaId }.coerceAtLeast(0)
     }
     val pagerState = rememberPagerState(initialPage = startIndex, pageCount = { items.size })
     val current = items.getOrNull(pagerState.currentPage)
+    val settledEntry = items.getOrNull(pagerState.settledPage)
     var itemPendingDelete by remember { mutableStateOf<LocalMediaItem?>(null) }
+
+    // Hoist a single lazily-created ExoPlayer for the whole viewer to avoid MediaCodec exhaustion.
+    val appContext = LocalContext.current.applicationContext
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var sharedPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
+    var activeVideoUri by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(settledEntry?.media?.mediaStoreId, settledEntry?.media?.isVideo) {
+        val settled = settledEntry
+        if (settled != null && settled.media.isVideo) {
+            val uriString = settled.media.contentUri.toString()
+            val player = sharedPlayer ?: ExoPlayer.Builder(appContext).build().also {
+                sharedPlayer = it
+            }
+            if (activeVideoUri != uriString) {
+                activeVideoUri = uriString
+                player.stop()
+                player.setMediaItem(MediaItem.fromUri(uriString))
+                player.prepare()
+            } else if (player.playbackState == ExoPlayer.STATE_IDLE) {
+                player.prepare()
+            }
+        } else {
+            sharedPlayer?.let { player ->
+                player.pause()
+                player.stop()
+                player.clearMediaItems()
+            }
+            activeVideoUri = null
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                sharedPlayer?.pause()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            sharedPlayer?.release()
+            sharedPlayer = null
+            activeVideoUri = null
+        }
+    }
 
     Scaffold(
         containerColor = Color.Black,
@@ -154,17 +237,22 @@ fun MediaViewerScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             when (current.status) {
                                 SyncStatus.SYNCED -> {
-                                    OutlinedButton(onClick = { itemPendingDelete = current.media }) {
-                                        Icon(Icons.Default.Delete, contentDescription = null)
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(stringResource(R.string.viewer_delete_local))
+                                    if (current.canDeleteLocal) {
+                                        OutlinedButton(
+                                            enabled = !isSyncRunning && !isFreeUpInProgress,
+                                            onClick = { itemPendingDelete = current.media }
+                                        ) {
+                                            Icon(Icons.Default.Delete, contentDescription = null)
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(stringResource(R.string.viewer_delete_local))
+                                        }
                                     }
                                 }
                                 SyncStatus.LOCAL_DELETED -> Unit
                                 else -> {
                                     val isUploading = current.status == SyncStatus.UPLOADING || isSyncRunning
                                     Button(
-                                        enabled = !isUploading,
+                                        enabled = !isUploading && !isFreeUpInProgress,
                                         onClick = {
                                             if (isSignedIn) onBackupSingle(current.media.mediaStoreId)
                                             else onRequireSignIn()
@@ -201,7 +289,12 @@ fun MediaViewerScreen(
             val entry = items.getOrNull(page) ?: return@HorizontalPager
             val isActivePage = pagerState.settledPage == page
             if (entry.media.isVideo) {
-                VideoPlayerBox(entry.media.contentUri.toString(), isActivePage)
+                val pagePlayer = if (isActivePage && activeVideoUri == entry.media.contentUri.toString()) {
+                    sharedPlayer
+                } else {
+                    null
+                }
+                VideoPageBox(item = entry.media, player = pagePlayer)
             } else {
                 ZoomableImageBox(entry.media)
             }
@@ -262,6 +355,9 @@ private fun ZoomableImageBox(item: LocalMediaItem) {
                         val pointerCount = event.changes.count { it.pressed }
 
                         if (pointerCount >= 2 || scale > 1f) {
+                            if (!zoomChange.isFinite() || zoomChange <= 0f || !panChange.x.isFinite() || !panChange.y.isFinite()) {
+                                continue
+                            }
                             val newScale = (scale * zoomChange).coerceIn(1f, 4f)
                             scale = newScale
                             if (newScale > 1f) {
@@ -286,53 +382,47 @@ private fun ZoomableImageBox(item: LocalMediaItem) {
             contentScale = ContentScale.Fit,
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer(
-                    scaleX = scale,
-                    scaleY = scale,
-                    translationX = offset.x,
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offset.x
                     translationY = offset.y
-                )
+                }
         )
     }
 }
 
 @Composable
-private fun VideoPlayerBox(uriString: String, isActivePage: Boolean) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val player = remember(uriString) {
-        ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(uriString))
+private fun VideoPageBox(item: LocalMediaItem, player: ExoPlayer?) {
+    if (player != null) {
+        AndroidView(
+            factory = { ctx -> PlayerView(ctx).apply { this.player = player } },
+            update = { view -> view.player = player },
+            onRelease = { view -> view.player = null },
+            modifier = Modifier.fillMaxSize()
+        )
+    } else {
+        val context = LocalContext.current
+        val request = remember(item.contentUri) {
+            ImageRequest.Builder(context)
+                .data(item.contentUri)
+                .videoFrameMillis(500)
+                .crossfade(true)
+                .build()
+        }
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            AsyncImage(
+                model = request,
+                contentDescription = item.displayName,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+            Icon(
+                painter = painterResource(R.drawable.ic_play_circle),
+                contentDescription = stringResource(R.string.label_video),
+                tint = Color.White,
+                modifier = Modifier.size(56.dp)
+            )
         }
     }
-
-    LaunchedEffect(player, isActivePage) {
-        if (isActivePage) {
-            if (player.playbackState == ExoPlayer.STATE_IDLE) {
-                player.prepare()
-            }
-        } else {
-            player.pause()
-        }
-    }
-
-    DisposableEffect(lifecycleOwner, player) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-                player.pause()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            player.release()
-        }
-    }
-
-    AndroidView(
-        factory = { ctx -> PlayerView(ctx).apply { this.player = player } },
-        update = { view -> view.player = player },
-        onRelease = { view -> view.player = null },
-        modifier = Modifier.fillMaxSize()
-    )
 }

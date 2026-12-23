@@ -1,5 +1,6 @@
 package com.m3n54.photosync.auth
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
@@ -9,35 +10,47 @@ import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 
+interface AuthStore {
+    fun consumeRecoveryFlag(): Boolean
+    fun markPendingAccountDbWipe()
+    fun clearPendingAccountDbWipe()
+    fun hasPendingAccountDbWipe(): Boolean
+    fun saveSession(state: AuthState, email: String?, sub: String?)
+    fun saveAuthState(state: AuthState)
+    fun loadAuthState(): AuthState?
+    fun saveUserEmail(email: String?)
+    fun loadUserEmail(): String?
+    fun saveAccountSub(sub: String?)
+    fun loadAccountSub(): String?
+    fun clearAuth()
+}
+
 class EncryptedAuthStore(
-    private val context: Context,
-    private val usePlainFallbackForTest: Boolean = false
-) {
+    context: Context
+) : AuthStore {
     private val appContext = context.applicationContext
     private val lock = Any()
     @Volatile
     private var recoveredFromCorruption = false
 
+    private val flagsPrefs: SharedPreferences by lazy {
+        appContext.getSharedPreferences(FLAGS_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
     private val prefs: SharedPreferences by lazy {
         synchronized(lock) {
-            if (usePlainFallbackForTest) {
-                appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            } else {
-                createEncryptedPrefsWithRecovery()
-            }
+            createEncryptedPrefsWithRecovery()
         }
     }
 
     private fun createEncryptedPrefsWithRecovery(): SharedPreferences {
         return try {
             buildEncryptedPrefs()
-        } catch (_: GeneralSecurityException) {
+        } catch (err: Exception) {
+            if (err !is GeneralSecurityException && err !is IOException) throw err
             wipeCorruptedStore()
             recoveredFromCorruption = true
-            buildEncryptedPrefs()
-        } catch (_: IOException) {
-            wipeCorruptedStore()
-            recoveredFromCorruption = true
+            markPendingAccountDbWipe()
             buildEncryptedPrefs()
         }
     }
@@ -68,40 +81,67 @@ class EncryptedAuthStore(
         }
     }
 
-    fun consumeRecoveryFlag(): Boolean {
+    override fun consumeRecoveryFlag(): Boolean {
         val wasRecovered = recoveredFromCorruption
         recoveredFromCorruption = false
         return wasRecovered
     }
 
-    fun saveAuthState(state: AuthState) {
+    // Synchronous commit is required so crash/process-death preserves account isolation markers.
+    @SuppressLint("ApplySharedPref")
+    override fun markPendingAccountDbWipe() {
+        flagsPrefs.edit().putBoolean(KEY_PENDING_ACCOUNT_DB_WIPE, true).commit()
+    }
+
+    @SuppressLint("ApplySharedPref")
+    override fun clearPendingAccountDbWipe() {
+        flagsPrefs.edit().remove(KEY_PENDING_ACCOUNT_DB_WIPE).commit()
+    }
+
+    override fun hasPendingAccountDbWipe(): Boolean {
+        return flagsPrefs.getBoolean(KEY_PENDING_ACCOUNT_DB_WIPE, false)
+    }
+
+    @SuppressLint("ApplySharedPref")
+    override fun saveSession(state: AuthState, email: String?, sub: String?) {
+        synchronized(lock) {
+            prefs.edit()
+                .putString(KEY_AUTH_STATE, state.jsonSerializeString())
+                .putString(KEY_USER_EMAIL, email)
+                .putString(KEY_ACCOUNT_SUB, sub)
+                .commit()
+        }
+    }
+
+    override fun saveAuthState(state: AuthState) {
         synchronized(lock) {
             prefs.edit().putString(KEY_AUTH_STATE, state.jsonSerializeString()).apply()
         }
     }
 
-    fun loadAuthState(): AuthState? = synchronized(lock) {
+    override fun loadAuthState(): AuthState? = synchronized(lock) {
         val raw = prefs.getString(KEY_AUTH_STATE, null) ?: return null
         runCatching { AuthState.jsonDeserialize(raw) }.getOrNull()
     }
 
-    fun saveUserEmail(email: String?) {
+    override fun saveUserEmail(email: String?) {
         synchronized(lock) {
             prefs.edit().putString(KEY_USER_EMAIL, email).apply()
         }
     }
 
-    fun loadUserEmail(): String? = synchronized(lock) { prefs.getString(KEY_USER_EMAIL, null) }
+    override fun loadUserEmail(): String? = synchronized(lock) { prefs.getString(KEY_USER_EMAIL, null) }
 
-    fun saveAccountSub(sub: String?) {
+    override fun saveAccountSub(sub: String?) {
         synchronized(lock) {
             prefs.edit().putString(KEY_ACCOUNT_SUB, sub).apply()
         }
     }
 
-    fun loadAccountSub(): String? = synchronized(lock) { prefs.getString(KEY_ACCOUNT_SUB, null) }
+    override fun loadAccountSub(): String? = synchronized(lock) { prefs.getString(KEY_ACCOUNT_SUB, null) }
 
-    fun clearAuth() {
+    @SuppressLint("ApplySharedPref")
+    override fun clearAuth() {
         synchronized(lock) {
             prefs.edit()
                 .remove(KEY_AUTH_STATE)
@@ -113,8 +153,10 @@ class EncryptedAuthStore(
 
     private companion object {
         const val PREFS_NAME = "photo_sync_auth_encrypted"
+        const val FLAGS_PREFS_NAME = "photo_sync_auth_flags"
         const val KEY_AUTH_STATE = "auth_state_json"
         const val KEY_USER_EMAIL = "user_email"
         const val KEY_ACCOUNT_SUB = "account_sub"
+        const val KEY_PENDING_ACCOUNT_DB_WIPE = "pending_account_db_wipe"
     }
 }

@@ -5,15 +5,15 @@ import androidx.work.Configuration
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.VideoFrameDecoder
-import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.m3n54.photosync.data.update.ApkInstallerHelper
 import com.m3n54.photosync.di.AppContainer
 import com.m3n54.photosync.service.AutoBackupScheduler
 import com.m3n54.photosync.service.BackupNotificationHelper
+import com.m3n54.photosync.service.BackupProgressBus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 class PhotoSyncApp : Application(), ImageLoaderFactory, Configuration.Provider {
@@ -31,7 +31,20 @@ class PhotoSyncApp : Application(), ImageLoaderFactory, Configuration.Provider {
         super.onCreate()
         BackupNotificationHelper.createChannel(this)
         appScope.launch {
-            runCatching { container.syncRunCoordinator.recoverStaleUploadingRows() }
+            runCatching {
+                container.accountDataCleaner.ensureStartupClean()
+            }
+            runCatching {
+                ApkInstallerHelper.clearOrphanedPartFiles(
+                    context = this@PhotoSyncApp,
+                    minAgeMs = ORPHAN_PART_MIN_AGE_MS
+                )
+            }
+            runCatching {
+                if (!BackupProgressBus.isSyncActive()) {
+                    container.syncRunCoordinator.recoverStaleUploadingRows()
+                }
+            }
             runCatching {
                 val settings = container.prefsStore.currentSettings()
                 if (settings.autoBackupEnabled) {
@@ -39,11 +52,6 @@ class PhotoSyncApp : Application(), ImageLoaderFactory, Configuration.Provider {
                 }
             }
         }
-    }
-
-    override fun onTerminate() {
-        appScope.cancel()
-        super.onTerminate()
     }
 
     override fun newImageLoader(): ImageLoader {
@@ -56,13 +64,11 @@ class PhotoSyncApp : Application(), ImageLoaderFactory, Configuration.Provider {
                     .maxSizePercent(0.20)
                     .build()
             }
-            .diskCache {
-                DiskCache.Builder()
-                    .directory(cacheDir.resolve("coil_thumb_cache"))
-                    .maxSizeBytes(128L * 1024L * 1024L)
-                    .build()
-            }
             .crossfade(true)
             .build()
+    }
+
+    private companion object {
+        const val ORPHAN_PART_MIN_AGE_MS = 10L * 60L * 1000L
     }
 }

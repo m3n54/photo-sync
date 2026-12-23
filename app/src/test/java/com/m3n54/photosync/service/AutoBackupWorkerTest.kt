@@ -9,8 +9,8 @@ import androidx.work.ListenableWorker
 import androidx.work.WorkerFactory
 import androidx.work.WorkerParameters
 import androidx.work.testing.TestListenableWorkerBuilder
+import com.m3n54.photosync.InMemoryAuthStore
 import com.m3n54.photosync.PhotoSyncApp
-import com.m3n54.photosync.auth.EncryptedAuthStore
 import com.m3n54.photosync.auth.GoogleAuthManager
 import com.m3n54.photosync.data.local.SyncDatabase
 import com.m3n54.photosync.data.local.SyncPreferencesStore
@@ -64,7 +64,7 @@ class AutoBackupWorkerTest {
             Manifest.permission.READ_MEDIA_IMAGES,
             Manifest.permission.READ_MEDIA_VIDEO
         )
-        val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+        val store = InMemoryAuthStore()
         val serviceConfig = AuthorizationServiceConfiguration(
             android.net.Uri.parse("https://accounts.google.com/o/oauth2/v2/auth"),
             android.net.Uri.parse("https://oauth2.googleapis.com/token")
@@ -136,7 +136,7 @@ class AutoBackupWorkerTest {
             Manifest.permission.READ_MEDIA_IMAGES,
             Manifest.permission.READ_MEDIA_VIDEO
         )
-        val store = EncryptedAuthStore(app, usePlainFallbackForTest = true)
+        val store = InMemoryAuthStore()
         val serviceConfig = AuthorizationServiceConfiguration(
             android.net.Uri.parse("https://accounts.google.com/o/oauth2/v2/auth"),
             android.net.Uri.parse("https://oauth2.googleapis.com/token")

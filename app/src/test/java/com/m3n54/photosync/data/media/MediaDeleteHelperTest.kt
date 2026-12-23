@@ -72,4 +72,24 @@ class MediaDeleteHelperTest {
 
         assertTrue(verified.isEmpty())
     }
+
+    @Test
+    fun verifyItemsBeforeDeleteFailsClosedOnMigratedV1RowWithoutContentSha256() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val file = File(context.cacheDir, "del_v1_legacy.jpg").apply { writeBytes("legacy".toByteArray()) }
+        val uri = Uri.fromFile(file)
+        val item = LocalMediaItem(20L, uri, "del_v1_legacy.jpg", "Camera", "image/jpeg", 6L, 1000L, 100L, false)
+
+        val records = mapOf(
+            20L to SyncedItemEntity(20L, item.fingerprint, "Camera", "image/jpeg", 6L, SyncStatus.SYNCED, "g20", "a1", null, 1L, contentSha256 = null)
+        )
+
+        val verified = MediaDeleteHelper.verifyItemsBeforeDelete(
+            items = listOf(item),
+            recordsById = records,
+            liveLookup = { mapOf(20L to item) },
+            contentResolver = context.contentResolver
+        )
+        assertTrue(verified.isEmpty())
+    }
 }

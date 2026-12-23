@@ -1,7 +1,11 @@
 package com.m3n54.photosync.auth
 
 import android.content.Context
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import com.m3n54.photosync.InMemoryAuthStore
+import com.m3n54.photosync.LoopbackTokenEndpointPolicy
+import com.m3n54.photosync.buildTestIdToken
 import com.m3n54.photosync.domain.AuthExpiredException
 import com.m3n54.photosync.domain.OAuthClientIdValidator
 import kotlinx.coroutines.test.runTest
@@ -50,17 +54,17 @@ class GoogleAuthManagerTest {
         accessToken: String = "initial-tok",
         refreshToken: String = "refresh-tok",
         expiresAtMillis: Long = System.currentTimeMillis() + 3_600_000L
-    ): EncryptedAuthStore {
-        val store = EncryptedAuthStore(context, usePlainFallbackForTest = true)
+    ): InMemoryAuthStore {
+        val store = InMemoryAuthStore()
         val serviceConfig = AuthorizationServiceConfiguration(
-            android.net.Uri.parse("$baseUrl/auth"),
-            android.net.Uri.parse("$baseUrl/token")
+            Uri.parse("$baseUrl/auth"),
+            Uri.parse("$baseUrl/token")
         )
         val authReq = AuthorizationRequest.Builder(
             serviceConfig,
             "123-abc.apps.googleusercontent.com",
             ResponseTypeValues.CODE,
-            android.net.Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect")
+            Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect")
         ).build()
         val authResp = AuthorizationResponse.Builder(authReq)
             .setAuthorizationCode("code-1")
@@ -70,7 +74,7 @@ class GoogleAuthManagerTest {
             net.openid.appauth.TokenRequest.Builder(serviceConfig, "123-abc.apps.googleusercontent.com")
                 .setGrantType("authorization_code")
                 .setAuthorizationCode("code-1")
-                .setRedirectUri(android.net.Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect"))
+                .setRedirectUri(Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect"))
                 .build()
         )
             .setAccessToken(accessToken)
@@ -94,6 +98,54 @@ class GoogleAuthManagerTest {
     }
 
     @Test
+    fun rejectsProductionHttpLoopbackTokenEndpointByDefault() {
+        assertTrue(GoogleTokenEndpointPolicy.isAllowed(Uri.parse("https://oauth2.googleapis.com/token")))
+        assertFalse(GoogleTokenEndpointPolicy.isAllowed(Uri.parse("http://127.0.0.1:8080/token")))
+        assertFalse(GoogleTokenEndpointPolicy.isAllowed(Uri.parse("http://localhost:8080/token")))
+        assertFalse(GoogleTokenEndpointPolicy.isAllowed(Uri.parse("https://evil.example.com/token")))
+    }
+
+    @Test
+    fun validateAndExtractIdTokenClaimsEnforcesOidcClaims() {
+        val manager = GoogleAuthManager(
+            context = context,
+            authStore = InMemoryAuthStore(),
+            httpClient = OkHttpClient(),
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+        val clientId = "123-abc.apps.googleusercontent.com"
+        val validToken = buildTestIdToken(
+            sub = "sub-valid",
+            email = "valid@example.com",
+            aud = clientId,
+            nonce = "nonce-1"
+        )
+        val claims = manager.validateAndExtractIdTokenClaims(validToken, clientId, "nonce-1")
+        assertEquals("sub-valid", claims.sub)
+        assertEquals("valid@example.com", claims.email)
+
+        val invalidCases = listOf(
+            null,
+            "not.a.valid.jwt.token",
+            buildTestIdToken(iss = "https://evil.example.com", aud = clientId, nonce = "nonce-1"),
+            buildTestIdToken(aud = "other-client.apps.googleusercontent.com", nonce = "nonce-1"),
+            buildTestIdToken(aud = clientId, nonce = "wrong-nonce"),
+            buildTestIdToken(aud = clientId, nonce = "nonce-1", expSeconds = 100L),
+            buildTestIdToken(sub = "", aud = clientId, nonce = "nonce-1")
+        )
+        for (bad in invalidCases) {
+            var threw = false
+            try {
+                manager.validateAndExtractIdTokenClaims(bad, clientId, "nonce-1")
+            } catch (_: IllegalStateException) {
+                threw = true
+            }
+            assertTrue("Expected failure for invalid idToken: $bad", threw)
+        }
+        manager.dispose()
+    }
+
+    @Test
     fun forcesSingleRefreshWhenBlockThrows401BeforeLocalExpiry() = runTest {
         val baseUrl = server.url("/").toString().trimEnd('/')
         server.enqueue(
@@ -108,7 +160,8 @@ class GoogleAuthManagerTest {
             context = context,
             authStore = store,
             httpClient = OkHttpClient(),
-            revokeEndpoint = "$baseUrl/revoke"
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
         )
 
         val seenTokens = mutableListOf<String>()
@@ -120,6 +173,31 @@ class GoogleAuthManagerTest {
 
         assertEquals("ok-after-refresh", result)
         assertEquals(listOf("initial-tok", "refreshed-tok"), seenTokens)
+        manager.dispose()
+    }
+
+    @Test
+    fun withFreshAccessTokenDoesNotRefreshNewAccountWhenEpochChangesInBlock() = runTest {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val store = seedSignedInStore(baseUrl)
+        val manager = GoogleAuthManager(
+            context = context,
+            authStore = store,
+            httpClient = OkHttpClient(),
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+
+        try {
+            manager.withFreshAccessToken {
+                manager.clearLocalAuthForSignOut()
+                throw AuthExpiredException("epoch changed")
+            }
+            fail("Expected AuthExpiredException")
+        } catch (_: AuthExpiredException) {
+            // expected
+        }
+        assertEquals(0, server.requestCount)
         manager.dispose()
     }
 
@@ -138,7 +216,8 @@ class GoogleAuthManagerTest {
             context = context,
             authStore = store,
             httpClient = OkHttpClient(),
-            revokeEndpoint = "$baseUrl/revoke"
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
         )
         manager.refreshSession()
         assertTrue(manager.authSession.value.isSignedIn)
@@ -172,7 +251,8 @@ class GoogleAuthManagerTest {
             context = context,
             authStore = store,
             httpClient = OkHttpClient(),
-            revokeEndpoint = "$baseUrl/revoke"
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
         )
         manager.refreshSession()
         assertTrue(manager.authSession.value.isSignedIn)
@@ -201,7 +281,8 @@ class GoogleAuthManagerTest {
             context = context,
             authStore = store,
             httpClient = OkHttpClient(),
-            revokeEndpoint = "$baseUrl/revoke"
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
         )
         manager.revokeAndSignOut()
 
@@ -224,7 +305,7 @@ class GoogleAuthManagerTest {
 
         lateinit var manager: GoogleAuthManager
         val interceptingClient = OkHttpClient.Builder()
-            .addInterceptor { chain ->
+            .addInterceptor {
                 observedSignedInDuringNetworkCall = manager.isSignedIn()
                 observedStoredStateDuringNetworkCall = store.loadAuthState()
                 observedSessionDuringNetworkCall = manager.authSession.value.isSignedIn
@@ -236,7 +317,8 @@ class GoogleAuthManagerTest {
             context = context,
             authStore = store,
             httpClient = interceptingClient,
-            revokeEndpoint = "$baseUrl/revoke"
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
         )
         manager.refreshSession()
         assertTrue(manager.authSession.value.isSignedIn)
@@ -250,6 +332,90 @@ class GoogleAuthManagerTest {
         assertFalse(manager.authSession.value.isSignedIn)
         assertNull(store.loadAuthState())
         assertNull(store.loadAccountSub())
+        manager.dispose()
+    }
+
+    @Test
+    fun http429AndCaptivePortalHtmlKeepUserSignedIn() = runTest {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(429)
+                .setBody("""{"error":"rate_limit_exceeded"}""")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "text/html")
+                .setBody("<html>captive portal</html>")
+        )
+
+        val store = seedSignedInStore(baseUrl)
+        val manager = GoogleAuthManager(
+            context = context,
+            authStore = store,
+            httpClient = OkHttpClient(),
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+        manager.refreshSession()
+
+        repeat(2) {
+            var threwIo = false
+            try {
+                manager.withFreshAccessToken { throw AuthExpiredException("HTTP 401") }
+            } catch (_: IOException) {
+                threwIo = true
+            }
+            assertTrue(threwIo)
+            assertTrue(manager.isSignedIn())
+            assertTrue(manager.authSession.value.isSignedIn)
+        }
+        manager.dispose()
+    }
+
+    @Test
+    fun nonTerminalOAuthErrorTemporarilyUnavailableKeepsSignedIn() = runTest {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(503)
+                .addHeader("Content-Type", "application/json")
+                .setBody("""{"error":"temporarily_unavailable","error_description":"Retry later"}""")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(400)
+                .addHeader("Content-Type", "application/json")
+                .setBody("""{"error":"temporarily_unavailable","error_description":"Busy"}""")
+        )
+
+        val store = seedSignedInStore(baseUrl)
+        val manager = GoogleAuthManager(
+            context = context,
+            authStore = store,
+            httpClient = OkHttpClient(),
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+        manager.refreshSession()
+
+        try {
+            manager.withFreshAccessToken { throw AuthExpiredException("HTTP 401") }
+            fail("Expected IOException")
+        } catch (_: IOException) {
+            // expected
+        }
+        assertTrue(manager.isSignedIn())
+
+        try {
+            manager.withFreshAccessToken { throw AuthExpiredException("HTTP 401") }
+            fail("Expected AuthExpiredException")
+        } catch (_: AuthExpiredException) {
+            // expected
+        }
+        assertTrue(manager.isSignedIn())
+        assertTrue(manager.authSession.value.isSignedIn)
         manager.dispose()
     }
 }

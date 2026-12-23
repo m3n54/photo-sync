@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.util.Base64
 import com.m3n54.photosync.BuildConfig
+import com.m3n54.photosync.core.network.awaitResponse
 import com.m3n54.photosync.domain.AuthExpiredException
 import com.m3n54.photosync.domain.AuthSession
 import com.m3n54.photosync.domain.AuthTokenProvider
@@ -36,28 +37,67 @@ import net.openid.appauth.browser.BrowserSelector
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 data class AuthHandleOutcome(
     val email: String?,
-    val accountChanged: Boolean
+    val accountChanged: Boolean,
+    val previousTokenToRevoke: String? = null
 )
+
+fun interface TokenEndpointPolicy {
+    fun isAllowed(endpoint: Uri): Boolean
+}
+
+object GoogleTokenEndpointPolicy : TokenEndpointPolicy {
+    override fun isAllowed(endpoint: Uri): Boolean {
+        val scheme = endpoint.scheme?.lowercase(Locale.ROOT)
+        val host = endpoint.host?.lowercase(Locale.ROOT)
+        val port = endpoint.port
+        return scheme == "https" &&
+            host == "oauth2.googleapis.com" &&
+            (port == -1 || port == 443) &&
+            endpoint.userInfo.isNullOrEmpty()
+    }
+}
 
 class GoogleAuthManager(
     context: Context,
-    private val authStore: EncryptedAuthStore,
+    private val authStore: AuthStore,
     private val httpClient: OkHttpClient,
     private val revokeEndpoint: String = "https://oauth2.googleapis.com/revoke",
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val tokenEndpointPolicy: TokenEndpointPolicy = GoogleTokenEndpointPolicy,
+    private val nowSecondsProvider: () -> Long = { System.currentTimeMillis() / 1000L }
 ) : AuthTokenProvider {
 
     private val appContext = context.applicationContext
     private val matcher = NonChromeBrowserMatcher()
     private val tokenMutex = Mutex()
     private val authEpoch = AtomicLong(0L)
+    private val stateLock = Any()
+
+    private val tokenHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .callTimeout(TOKEN_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(TOKEN_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    private val revokeHttpClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .callTimeout(REVOKE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
 
     @Volatile
     private var cachedState: AuthState? = null
@@ -75,14 +115,16 @@ class GoogleAuthManager(
     val authSession: StateFlow<AuthSession> = _authSession.asStateFlow()
 
     fun refreshSession() {
-        val state = loadOrCacheState()
         val browser = resolvePreferredBrowser()
-        _authSession.value = AuthSession(
-            isSignedIn = state?.isAuthorized == true,
-            email = authStore.loadUserEmail(),
-            accountSub = authStore.loadAccountSub(),
-            resolvedBrowserName = browser?.let { matcher.browserDisplayName(it.packageName) }
-        )
+        synchronized(stateLock) {
+            val state = loadOrCacheStateLocked()
+            _authSession.value = AuthSession(
+                isSignedIn = state?.isAuthorized == true,
+                email = authStore.loadUserEmail(),
+                accountSub = authStore.loadAccountSub(),
+                resolvedBrowserName = browser?.let { matcher.browserDisplayName(it.packageName) }
+            )
+        }
     }
 
     fun resolveClientId(): String = BuildConfig.GOOGLE_CLIENT_ID.trim()
@@ -94,26 +136,17 @@ class GoogleAuthManager(
         return matcher.selectBestBrowser(browsers)
     }
 
-    private fun getOrBuildAuthService(pinnedBrowser: BrowserDescriptor? = null): AuthorizationService {
-        synchronized(serviceLock) {
-            if (pinnedBrowser != null) {
-                activeAuthService?.dispose()
-                val exactMatcher = BrowserMatcher { descriptor ->
-                    descriptor.packageName == pinnedBrowser.packageName &&
-                        descriptor.useCustomTab == pinnedBrowser.useCustomTab
-                }
-                val config = AppAuthConfiguration.Builder()
-                    .setBrowserMatcher(exactMatcher)
-                    .build()
-                return AuthorizationService(appContext, config).also { activeAuthService = it }
-            }
-            return activeAuthService ?: run {
-                val config = AppAuthConfiguration.Builder()
-                    .setBrowserMatcher(matcher)
-                    .build()
-                AuthorizationService(appContext, config).also { activeAuthService = it }
-            }
+    private fun buildPinnedAuthServiceLocked(pinnedBrowser: BrowserDescriptor): AuthorizationService {
+        activeAuthService?.dispose()
+        val exactMatcher = BrowserMatcher { descriptor ->
+            descriptor.packageName == pinnedBrowser.packageName &&
+                descriptor.useCustomTab == pinnedBrowser.useCustomTab &&
+                matcher.matches(descriptor)
         }
+        val config = AppAuthConfiguration.Builder()
+            .setBrowserMatcher(exactMatcher)
+            .build()
+        return AuthorizationService(appContext, config).also { activeAuthService = it }
     }
 
     fun createAuthIntent(): Intent {
@@ -136,12 +169,17 @@ class GoogleAuthManager(
             .setPrompt("select_account")
             .build()
 
-        val pinnedService = getOrBuildAuthService(selectedBrowser)
-        val customTabsIntent = pinnedService.createCustomTabsIntentBuilder(request.toUri()).build()
-        return pinnedService.getAuthorizationRequestIntent(request, customTabsIntent)
+        return synchronized(serviceLock) {
+            val pinnedService = buildPinnedAuthServiceLocked(selectedBrowser)
+            val customTabsIntent = pinnedService.createCustomTabsIntentBuilder(request.toUri()).build()
+            pinnedService.getAuthorizationRequestIntent(request, customTabsIntent)
+        }
     }
 
-    suspend fun handleAuthResponse(intent: Intent): Result<AuthHandleOutcome> {
+    suspend fun handleAuthResponse(
+        intent: Intent,
+        onBeforePublishAccountSwitch: (suspend () -> Unit)? = null
+    ): Result<AuthHandleOutcome> {
         return try {
             val resp = AuthorizationResponse.fromIntent(intent)
             val ex = AuthorizationException.fromIntent(intent)
@@ -152,75 +190,148 @@ class GoogleAuthManager(
             val tokenResponse = performTokenRequest(resp.createTokenExchangeRequest())
             state.update(tokenResponse, null)
 
-            val claims = extractIdTokenClaims(tokenResponse.idToken)
-            val previousSub = withContext(ioDispatcher) { authStore.loadAccountSub() }
-            val accountChanged = previousSub != null && claims.sub != null && previousSub != claims.sub
+            val claims = validateAndExtractIdTokenClaims(
+                idToken = tokenResponse.idToken,
+                expectedClientId = resp.request.clientId,
+                expectedNonce = resp.request.nonce
+            )
+            val (previousSub, previousToken, hadPreviousAuthorized) = withContext(ioDispatcher) {
+                synchronized(stateLock) {
+                    val prev = loadOrCacheStateLocked()
+                    Triple(
+                        authStore.loadAccountSub(),
+                        prev?.refreshToken ?: prev?.accessToken,
+                        prev?.isAuthorized == true
+                    )
+                }
+            }
+            val hadPreviousSession = hadPreviousAuthorized || previousSub != null
+            val accountChanged = hadPreviousSession &&
+                (previousSub == null || previousSub != claims.sub)
 
             withContext(NonCancellable + ioDispatcher) {
-                authEpoch.incrementAndGet()
-                cachedState = state
-                authStore.saveAuthState(state)
-                authStore.saveUserEmail(claims.email)
-                authStore.saveAccountSub(claims.sub)
+                if (accountChanged) {
+                    synchronized(stateLock) {
+                        authEpoch.incrementAndGet()
+                        authStore.markPendingAccountDbWipe()
+                    }
+                    onBeforePublishAccountSwitch?.invoke()
+                }
+                synchronized(stateLock) {
+                    if (!accountChanged) {
+                        authEpoch.incrementAndGet()
+                    }
+                    cachedState = state
+                    authStore.saveSession(state, claims.email, claims.sub)
+                }
                 refreshSession()
             }
-            Result.success(AuthHandleOutcome(email = claims.email, accountChanged = accountChanged))
+            Result.success(
+                AuthHandleOutcome(
+                    email = claims.email,
+                    accountChanged = accountChanged,
+                    previousTokenToRevoke = if (accountChanged) previousToken else null
+                )
+            )
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
             Result.failure(t)
+        } finally {
+            dispose()
         }
     }
 
     override fun currentEpoch(): Long = authEpoch.get()
 
     override suspend fun <T> withFreshAccessToken(block: suspend (String) -> T): T {
+        val beforeEpoch = authEpoch.get()
         val token = obtainAccessToken(forceRefresh = false)
         return try {
             block(token)
         } catch (authEx: AuthExpiredException) {
+            if (authEpoch.get() != beforeEpoch) throw authEx
             val refreshed = obtainAccessToken(forceRefresh = true)
-            if (refreshed == token) throw authEx
+            if (refreshed == token || authEpoch.get() != beforeEpoch) throw authEx
             block(refreshed)
         }
     }
 
     private suspend fun obtainAccessToken(forceRefresh: Boolean): String = tokenMutex.withLock {
         val startEpoch = authEpoch.get()
-        val state = withContext(ioDispatcher) { loadOrCacheState() }
-            ?: throw AuthExpiredException("Belum login ke akun Google pribadi.")
-
-        if (forceRefresh) {
-            state.needsTokenRefresh = true
-        }
-        val beforeAccessToken = state.accessToken
-        val beforeExpiry = state.accessTokenExpirationTime
-
-        val freshToken = if (!state.needsTokenRefresh && !state.accessToken.isNullOrBlank()) {
-            state.accessToken!!
-        } else {
-            val refreshRequest = try {
-                state.createTokenRefreshRequest()
-            } catch (_: Exception) {
-                throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang via Opera.")
+        val (needsRefresh, existingToken, beforeAccessToken, beforeExpiry, refreshRequest) = synchronized(stateLock) {
+            val state = loadOrCacheStateLocked()
+                ?: throw AuthExpiredException("Belum login ke akun Google pribadi.")
+            val snapshot = AuthState.jsonDeserialize(state.jsonSerializeString())
+            if (forceRefresh) {
+                snapshot.needsTokenRefresh = true
             }
+            val needs = snapshot.needsTokenRefresh || snapshot.accessToken.isNullOrBlank()
+            val req = if (needs) {
+                try {
+                    snapshot.createTokenRefreshRequest()
+                } catch (_: Exception) {
+                    throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang via Opera.")
+                }
+            } else {
+                null
+            }
+            TokenRefreshSnapshot(
+                needsRefresh = needs,
+                existingToken = snapshot.accessToken,
+                beforeAccessToken = snapshot.accessToken,
+                beforeExpiry = snapshot.accessTokenExpirationTime,
+                refreshRequest = req
+            )
+        }
+
+        val (freshToken, updatedState) = if (!needsRefresh && !existingToken.isNullOrBlank()) {
+            existingToken to null
+        } else {
+            val req = refreshRequest
+                ?: throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang via Opera.")
             try {
-                val tokenResp = performTokenRequest(refreshRequest)
-                state.update(tokenResp, null)
-                tokenResp.accessToken
+                val tokenResp = performTokenRequest(req)
+                val updated = synchronized(stateLock) {
+                    if (authEpoch.get() != startEpoch) {
+                        throw AuthExpiredException("Sesi akun telah ditutup.")
+                    }
+                    val current = loadOrCacheStateLocked()
+                        ?: throw AuthExpiredException("Sesi akun telah ditutup.")
+                    val copy = AuthState.jsonDeserialize(current.jsonSerializeString())
+                    copy.update(tokenResp, null)
+                    copy
+                }
+                val newTok = tokenResp.accessToken
                     ?: throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang via Opera.")
+                newTok to updated
             } catch (ce: CancellationException) {
                 throw ce
             } catch (ex: AuthorizationException) {
-                state.update(null as TokenResponse?, ex)
-                if (ex.type == AuthorizationException.TYPE_OAUTH_TOKEN_ERROR) {
-                    withContext(ioDispatcher) {
-                        if (authEpoch.get() == startEpoch) {
-                            cachedState = state
-                            authStore.saveAuthState(state)
+                val isTerminalOAuthError = ex.type == AuthorizationException.TYPE_OAUTH_TOKEN_ERROR &&
+                    ex.error in TERMINAL_OAUTH_ERRORS
+                if (isTerminalOAuthError) {
+                    val updated = withContext(ioDispatcher) {
+                        synchronized(stateLock) {
+                            if (authEpoch.get() == startEpoch) {
+                                val current = loadOrCacheStateLocked()
+                                if (current != null) {
+                                    val copy = AuthState.jsonDeserialize(current.jsonSerializeString())
+                                    copy.update(null as TokenResponse?, ex)
+                                    cachedState = copy
+                                    authStore.saveAuthState(copy)
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
                         }
                     }
-                    refreshSession()
+                    if (updated) {
+                        refreshSession()
+                    }
                 }
                 throw AuthExpiredException(
                     ex.errorDescription ?: "Sesi login kedaluwarsa, silakan login ulang via Opera."
@@ -240,11 +351,15 @@ class GoogleAuthManager(
             throw AuthExpiredException("Sesi akun telah ditutup.")
         }
 
-        if (state.accessToken != beforeAccessToken || state.accessTokenExpirationTime != beforeExpiry) {
+        if (updatedState != null &&
+            (updatedState.accessToken != beforeAccessToken || updatedState.accessTokenExpirationTime != beforeExpiry)
+        ) {
             withContext(ioDispatcher) {
-                if (authEpoch.get() == startEpoch) {
-                    cachedState = state
-                    authStore.saveAuthState(state)
+                synchronized(stateLock) {
+                    if (authEpoch.get() == startEpoch) {
+                        cachedState = updatedState
+                        authStore.saveAuthState(updatedState)
+                    }
                 }
             }
         }
@@ -254,10 +369,8 @@ class GoogleAuthManager(
     private suspend fun performTokenRequest(tokenRequest: TokenRequest): TokenResponse =
         withContext(ioDispatcher) {
             val endpoint = tokenRequest.configuration.tokenEndpoint
-            val host = endpoint.host?.lowercase().orEmpty()
-            val isLoopback = host == "localhost" || host == "127.0.0.1" || host == "::1"
-            require(endpoint.scheme == "https" || (endpoint.scheme == "http" && isLoopback)) {
-                "Token endpoint harus menggunakan HTTPS."
+            require(tokenEndpointPolicy.isAllowed(endpoint)) {
+                "Token endpoint tidak diizinkan."
             }
 
             val formBuilder = FormBody.Builder()
@@ -273,7 +386,7 @@ class GoogleAuthManager(
             NoClientAuthentication.INSTANCE.getRequestHeaders(tokenRequest.clientId)
                 ?.forEach { (k, v) -> requestBuilder.header(k, v) }
 
-            httpClient.newCall(requestBuilder.build()).execute().use { response ->
+            tokenHttpClient.newCall(requestBuilder.build()).awaitResponse().use { response ->
                 val rawBody = response.body?.string().orEmpty()
                 val json = runCatching { JSONObject(rawBody) }.getOrNull()
                 if (response.isSuccessful && json != null && !json.has("error")) {
@@ -286,31 +399,27 @@ class GoogleAuthManager(
                     val errorDesc = (json?.opt("error_description") as? String)?.takeIf { it.isNotBlank() }
                         ?: (errorObj?.opt("message") as? String)?.takeIf { it.isNotBlank() }
                         ?: "Token request failed (HTTP ${response.code})"
-                    if (response.code >= 500) {
+                    if (response.code >= 500 || response.code == 429 || response.code == 408 || json == null || error == null) {
                         throw IOException(errorDesc)
                     }
-                    if (error != null) {
-                        val template = AuthorizationException.TokenRequestErrors.byString(error)
-                        throw AuthorizationException.fromOAuthTemplate(template, error, errorDesc, null)
-                    }
-                    throw AuthorizationException.fromTemplate(
-                        AuthorizationException.TokenRequestErrors.OTHER,
-                        IllegalStateException(errorDesc)
-                    )
+                    val template = AuthorizationException.TokenRequestErrors.byString(error)
+                    throw AuthorizationException.fromOAuthTemplate(template, error, errorDesc, null)
                 }
             }
         }
 
     fun isSignedIn(): Boolean = loadOrCacheState()?.isAuthorized == true
 
-    fun currentEmail(): String? = authStore.loadUserEmail()
-
     suspend fun clearLocalAuthForSignOut(): String? = withContext(NonCancellable + ioDispatcher) {
-        authEpoch.incrementAndGet()
-        val state = loadOrCacheState()
-        val token = state?.refreshToken ?: state?.accessToken
-        authStore.clearAuth()
-        cachedState = null
+        val token = synchronized(stateLock) {
+            authEpoch.incrementAndGet()
+            val state = loadOrCacheStateLocked()
+            val existing = state?.refreshToken ?: state?.accessToken
+            authStore.markPendingAccountDbWipe()
+            authStore.clearAuth()
+            cachedState = null
+            existing
+        }
         refreshSession()
         token
     }
@@ -319,12 +428,11 @@ class GoogleAuthManager(
         if (token.isNullOrBlank()) return
         withContext(ioDispatcher) {
             runCatching {
-                val revokeClient = httpClient.newBuilder()
-                    .callTimeout(REVOKE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                    .build()
+                val uri = Uri.parse(revokeEndpoint)
+                if (!tokenEndpointPolicy.isAllowed(uri)) return@runCatching
                 val body = FormBody.Builder().add("token", token).build()
                 val req = Request.Builder().url(revokeEndpoint).post(body).build()
-                revokeClient.newCall(req).execute().close()
+                revokeHttpClient.newCall(req).awaitResponse().close()
             }
         }
     }
@@ -341,26 +449,96 @@ class GoogleAuthManager(
         }
     }
 
-    private fun loadOrCacheState(): AuthState? {
+    private fun loadOrCacheState(): AuthState? = synchronized(stateLock) {
+        loadOrCacheStateLocked()
+    }
+
+    private fun loadOrCacheStateLocked(): AuthState? {
         return cachedState ?: authStore.loadAuthState()?.also { cachedState = it }
     }
 
-    private data class IdClaims(val sub: String?, val email: String?)
+    internal data class IdClaims(val sub: String, val email: String?)
 
-    private fun extractIdTokenClaims(idToken: String?): IdClaims {
-        val payloadPart = idToken?.split(".")?.getOrNull(1) ?: return IdClaims(null, null)
-        return runCatching {
-            val decoded = String(Base64.decode(payloadPart, Base64.URL_SAFE or Base64.NO_WRAP))
-            val obj = JSONObject(decoded)
-            IdClaims(
-                sub = obj.optString("sub").takeIf { it.isNotBlank() },
-                email = obj.optString("email").takeIf { it.isNotBlank() }
-            )
-        }.getOrDefault(IdClaims(null, null))
+    private data class TokenRefreshSnapshot(
+        val needsRefresh: Boolean,
+        val existingToken: String?,
+        val beforeAccessToken: String?,
+        val beforeExpiry: Long?,
+        val refreshRequest: TokenRequest?
+    )
+
+    internal fun validateAndExtractIdTokenClaims(
+        idToken: String?,
+        expectedClientId: String,
+        expectedNonce: String?
+    ): IdClaims {
+        val raw = idToken?.trim()
+            ?: throw IllegalStateException("ID token tidak ditemukan dalam respons otentikasi.")
+        val parts = raw.split(".")
+        if (parts.size != 3 || parts.any { it.isBlank() }) {
+            throw IllegalStateException("Format ID token tidak valid.")
+        }
+        val obj = runCatching {
+            val decoded = String(Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING))
+            JSONObject(decoded)
+        }.getOrElse {
+            throw IllegalStateException("Payload ID token tidak dapat dibaca.", it)
+        }
+
+        val issuer = obj.optString("iss").trim()
+        if (issuer !in ALLOWED_ISSUERS) {
+            throw IllegalStateException("Issuer ID token tidak valid.")
+        }
+
+        val audRaw = obj.opt("aud")
+        val audienceValid = when (audRaw) {
+            is String -> audRaw == expectedClientId
+            is JSONArray -> {
+                val audiences = (0 until audRaw.length()).mapNotNull { audRaw.optString(it).takeIf { s -> s.isNotBlank() } }
+                val azp = obj.optString("azp").takeIf { it.isNotBlank() }
+                expectedClientId in audiences && (audiences.size == 1 || azp == expectedClientId)
+            }
+            else -> false
+        }
+        if (!audienceValid) {
+            throw IllegalStateException("Audience ID token tidak cocok dengan Client ID aplikasi.")
+        }
+
+        val exp = obj.optLong("exp", -1L)
+        val nowSeconds = nowSecondsProvider()
+        if (exp <= 0L || exp + ID_TOKEN_CLOCK_SKEW_SECONDS <= nowSeconds) {
+            throw IllegalStateException("ID token sudah kedaluwarsa.")
+        }
+
+        if (!expectedNonce.isNullOrBlank()) {
+            val actualNonce = obj.optString("nonce").takeIf { it.isNotBlank() }
+            if (actualNonce != expectedNonce) {
+                throw IllegalStateException("Nonce ID token tidak cocok.")
+            }
+        }
+
+        val sub = obj.optString("sub").trim()
+        if (sub.isBlank()) {
+            throw IllegalStateException("Subject (sub) ID token kosong.")
+        }
+        val email = obj.optString("email").trim().takeIf { it.isNotBlank() }
+        return IdClaims(sub = sub, email = email)
     }
 
     companion object {
         private const val REVOKE_TIMEOUT_SECONDS = 5L
+        private const val TOKEN_TIMEOUT_SECONDS = 20L
+        private const val ID_TOKEN_CLOCK_SKEW_SECONDS = 300L
+        private val ALLOWED_ISSUERS = setOf(
+            "https://accounts.google.com",
+            "accounts.google.com"
+        )
+        private val TERMINAL_OAUTH_ERRORS = setOf(
+            "invalid_grant",
+            "invalid_client",
+            "unauthorized_client",
+            "invalid_scope"
+        )
         val SCOPES = listOf(
             "https://www.googleapis.com/auth/photoslibrary.appendonly",
             "https://www.googleapis.com/auth/photoslibrary.readonly.appcreateddata",

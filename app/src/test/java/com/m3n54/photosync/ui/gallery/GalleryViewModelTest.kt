@@ -8,6 +8,7 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.provider.MediaStore
 import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.m3n54.photosync.data.local.SyncDatabase
@@ -20,6 +21,7 @@ import com.m3n54.photosync.data.media.MediaCacheRepository
 import com.m3n54.photosync.data.media.MediaStoreRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -28,6 +30,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -65,7 +68,7 @@ class GalleryViewModelTest {
             isVideo = isVideo
         )
 
-    private fun registerFakeMediaProvider(items: List<LocalMediaItem>) {
+    private fun registerFakeMediaProvider(itemsProvider: () -> List<LocalMediaItem>) {
         val provider = object : ContentProvider() {
             override fun onCreate(): Boolean = true
             override fun query(
@@ -85,20 +88,24 @@ class GalleryViewModelTest {
                     MediaStore.MediaColumns.DATE_MODIFIED
                 )
                 val cursor = MatrixCursor(cols)
+                val requestedIds = selectionArgs?.mapNotNull { it.toLongOrNull() }?.toSet()
                 if (uri == MediaStore.Images.Media.EXTERNAL_CONTENT_URI) {
-                    items.filter { !it.isVideo }.forEach { item ->
-                        cursor.addRow(
-                            arrayOf(
-                                item.mediaStoreId,
-                                item.displayName,
-                                item.bucketName,
-                                item.mimeType,
-                                item.sizeBytes,
-                                item.dateTakenMillis,
-                                item.dateModifiedSec
+                    itemsProvider()
+                        .filter { !it.isVideo }
+                        .filter { requestedIds == null || it.mediaStoreId in requestedIds }
+                        .forEach { item ->
+                            cursor.addRow(
+                                arrayOf(
+                                    item.mediaStoreId,
+                                    item.displayName,
+                                    item.bucketName,
+                                    item.mimeType,
+                                    item.sizeBytes,
+                                    item.dateTakenMillis,
+                                    item.dateModifiedSec
+                                )
                             )
-                        )
-                    }
+                        }
                 }
                 return cursor
             }
@@ -111,24 +118,37 @@ class GalleryViewModelTest {
         ShadowContentResolver.registerProviderInternal(MediaStore.AUTHORITY, provider)
     }
 
+    private fun registerFakeMediaProvider(items: List<LocalMediaItem>) =
+        registerFakeMediaProvider { items }
+
+    private fun buildInMemoryDb(app: Application): SyncDatabase =
+        Room.inMemoryDatabaseBuilder(app, SyncDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+
     @Test
     fun mergesMediaItemsComputesDateSectionsAndRequiresVerifiedRecordForFreeUp() {
         val item1 = sampleItem(1L, "Camera", 1024L)
         val item2 = sampleItem(2L, "All", 2048L, isVideo = true)
         val item3 = sampleItem(3L, "Camera", 1024L)
+        val item4 = sampleItem(4L, "Camera", 1024L)
         val synced = listOf(
-            SyncedItemEntity(1L, item1.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.SYNCED, "g1", "a1", null, 1L),
+            SyncedItemEntity(1L, item1.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.SYNCED, "g1", "a1", null, 1L, "sha-1"),
             // No googleMediaItemId -> must NOT be eligible for Free Up
-            SyncedItemEntity(3L, item3.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.SYNCED, null, "a1", null, 1L)
+            SyncedItemEntity(3L, item3.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.SYNCED, null, "a1", null, 1L, "sha-3"),
+            // Missing contentSha256 (v1 row) -> must NOT be eligible for Free Up
+            SyncedItemEntity(4L, item4.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.SYNCED, "g4", "a1", null, 1L, null)
         )
 
-        val merged = GalleryStateMapper.merge(listOf(item1, item2, item3), synced, selectedBucket = null)
-        assertEquals(3, merged.items.size)
+        val merged = GalleryStateMapper.merge(listOf(item1, item2, item3, item4), synced, selectedBucket = null)
+        assertEquals(4, merged.items.size)
         assertEquals(listOf("All", "Camera"), merged.buckets)
         assertEquals(1, merged.groupedSections.size)
         assertEquals(listOf(2L), merged.pendingBackupIds)
         assertEquals(1, merged.freeUpEligibleItems.size)
         assertEquals(1024L, merged.freeUpBytes)
+        assertTrue(merged.items.first { it.media.mediaStoreId == 1L }.canDeleteLocal)
+        assertFalse(merged.items.first { it.media.mediaStoreId == 4L }.canDeleteLocal)
     }
 
     @Test
@@ -140,19 +160,20 @@ class GalleryViewModelTest {
                 sampleItem(20L, "All")
             )
         )
-        val db = Room.inMemoryDatabaseBuilder(app, SyncDatabase::class.java).allowMainThreadQueries().build()
+        val db = buildInMemoryDb(app)
+        val mediaRepo = MediaStoreRepository(app.contentResolver, ioDispatcher = testDispatcher)
+        val cacheRepo = MediaCacheRepository(mediaRepo)
+        val vm = GalleryViewModel(
+            savedStateHandle = SavedStateHandle(),
+            syncItemDao = db.syncItemDao(),
+            mediaCacheRepo = cacheRepo,
+            mediaRepo = mediaRepo,
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            contentResolver = app.contentResolver,
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher
+        )
         try {
-            val savedStateHandle = SavedStateHandle()
-            val mediaRepo = MediaStoreRepository(app.contentResolver)
-            val cacheRepo = MediaCacheRepository(mediaRepo)
-            val vm = GalleryViewModel(
-                savedStateHandle = savedStateHandle,
-                syncItemDao = db.syncItemDao(),
-                mediaCacheRepo = cacheRepo,
-                mediaRepo = mediaRepo,
-                prefsStore = SyncPreferencesStore.getInstance(app),
-                contentResolver = app.contentResolver
-            )
             backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
                 vm.uiState.collect {}
             }
@@ -187,6 +208,7 @@ class GalleryViewModelTest {
             vm.pendingDeleteIds = listOf(10L, 20L)
             assertEquals(listOf(10L, 20L), vm.pendingDeleteIds)
         } finally {
+            vm.viewModelScope.cancel()
             db.close()
         }
     }
@@ -221,19 +243,21 @@ class GalleryViewModelTest {
         app.getSharedPreferences("photo_sync_prefs", android.content.Context.MODE_PRIVATE)
             .edit().clear().commit()
         registerFakeMediaProvider(listOf(sampleItem(10L, "Camera")))
-        val db = Room.inMemoryDatabaseBuilder(app, SyncDatabase::class.java).allowMainThreadQueries().build()
+        val db = buildInMemoryDb(app)
+        val mediaRepo = MediaStoreRepository(app.contentResolver, ioDispatcher = testDispatcher)
+        val cacheRepo = MediaCacheRepository(mediaRepo)
+        val prefsStore = SyncPreferencesStore(app)
+        val vm = GalleryViewModel(
+            savedStateHandle = SavedStateHandle(),
+            syncItemDao = db.syncItemDao(),
+            mediaCacheRepo = cacheRepo,
+            mediaRepo = mediaRepo,
+            prefsStore = prefsStore,
+            contentResolver = app.contentResolver,
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher
+        )
         try {
-            val mediaRepo = MediaStoreRepository(app.contentResolver)
-            val cacheRepo = MediaCacheRepository(mediaRepo)
-            val prefsStore = SyncPreferencesStore(app)
-            val vm = GalleryViewModel(
-                savedStateHandle = SavedStateHandle(),
-                syncItemDao = db.syncItemDao(),
-                mediaCacheRepo = cacheRepo,
-                mediaRepo = mediaRepo,
-                prefsStore = prefsStore,
-                contentResolver = app.contentResolver
-            )
             backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
                 vm.uiState.collect {}
             }
@@ -248,6 +272,7 @@ class GalleryViewModelTest {
             assertEquals(2, vm.uiState.first { it.gridColumns == 2 }.gridColumns)
             assertEquals(2, prefsStore.currentSettings().galleryGridColumns)
         } finally {
+            vm.viewModelScope.cancel()
             db.close()
         }
     }
@@ -266,28 +291,31 @@ class GalleryViewModelTest {
     }
 
     @Test
-    fun markLocalDeletedRemovesDeletedIdsFromSelectionOnly() = runTest {
+    fun markLocalDeletedRemovesDeletedIdsFromSelectionAndMarksOnlyRemovedMediaStoreRows() = runTest {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val item1 = sampleItem(10L, "Camera", 1024L)
         val item2 = sampleItem(20L, "Camera", 2048L)
-        registerFakeMediaProvider(listOf(item1, item2))
-        val db = Room.inMemoryDatabaseBuilder(app, SyncDatabase::class.java).allowMainThreadQueries().build()
+        var liveMedia = listOf(item1, item2)
+        registerFakeMediaProvider { liveMedia }
+        val db = buildInMemoryDb(app)
+        val mediaRepo = MediaStoreRepository(app.contentResolver, ioDispatcher = testDispatcher)
+        val cacheRepo = MediaCacheRepository(mediaRepo)
+        val vm = GalleryViewModel(
+            savedStateHandle = SavedStateHandle(),
+            syncItemDao = db.syncItemDao(),
+            mediaCacheRepo = cacheRepo,
+            mediaRepo = mediaRepo,
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            contentResolver = app.contentResolver,
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher
+        )
         try {
             db.syncItemDao().upsertAll(
                 listOf(
-                    SyncedItemEntity(10L, item1.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.SYNCED, "g1", "a1", null, 1L),
-                    SyncedItemEntity(20L, item2.fingerprint, "Camera", "image/jpeg", 2048L, SyncStatus.SYNCED, "g2", "a1", null, 1L)
+                    SyncedItemEntity(10L, item1.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.SYNCED, "g1", "a1", null, 1L, "sha-10"),
+                    SyncedItemEntity(20L, item2.fingerprint, "Camera", "image/jpeg", 2048L, SyncStatus.SYNCED, "g2", "a1", null, 1L, "sha-20")
                 )
-            )
-            val mediaRepo = MediaStoreRepository(app.contentResolver)
-            val cacheRepo = MediaCacheRepository(mediaRepo)
-            val vm = GalleryViewModel(
-                savedStateHandle = SavedStateHandle(),
-                syncItemDao = db.syncItemDao(),
-                mediaCacheRepo = cacheRepo,
-                mediaRepo = mediaRepo,
-                prefsStore = SyncPreferencesStore.getInstance(app),
-                contentResolver = app.contentResolver
             )
             backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
                 vm.uiState.collect {}
@@ -300,10 +328,27 @@ class GalleryViewModelTest {
             vm.toggleSelection(20L)
             assertEquals(setOf(10L, 20L), vm.uiState.first { it.selectedIds == setOf(10L, 20L) }.selectedIds)
 
+            // Simulate item 10 actually deleted from MediaStore while item 20 survived.
+            liveMedia = listOf(item2)
             vm.markLocalDeleted(listOf(10L))
             val updated = vm.uiState.first { it.selectedIds == setOf(20L) }
             assertEquals(setOf(20L), updated.selectedIds)
+
+            // Wait for Room transaction to persist LOCAL_DELETED for item 10 before asserting & closing DB.
+            val rowsAfterFirstDelete = db.syncItemDao().observeAll().first { rows ->
+                rows.any { it.mediaStoreId == 10L && it.status == SyncStatus.LOCAL_DELETED }
+            }
+            assertEquals(
+                SyncStatus.LOCAL_DELETED,
+                rowsAfterFirstDelete.first { it.mediaStoreId == 10L }.status
+            )
+
+            // Calling markLocalDeleted on surviving item 20 keeps it SYNCED.
+            vm.markLocalDeleted(listOf(20L))
+            vm.uiState.first { it.selectedIds.isEmpty() }
+            assertEquals(SyncStatus.SYNCED, db.syncItemDao().getByIds(listOf(20L)).single().status)
         } finally {
+            vm.viewModelScope.cancel()
             db.close()
         }
     }

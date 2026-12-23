@@ -53,9 +53,15 @@ object AutoBackupScheduler {
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES)
             .build()
 
+        val policy = if (BackupProgressBus.isSyncActive()) {
+            ExistingWorkPolicy.KEEP
+        } else {
+            ExistingWorkPolicy.REPLACE
+        }
+
         WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
             ONE_TIME_WORK_NAME,
-            ExistingWorkPolicy.KEEP,
+            policy,
             request
         )
     }

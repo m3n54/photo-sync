@@ -7,16 +7,21 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import androidx.annotation.RequiresApi
-import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedItemEntity
+import com.m3n54.photosync.domain.DuplicateChecker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 
 data class RecoverableDeleteItem(
-    val mediaStoreId: Long,
-    val contentUri: Uri,
+    val media: LocalMediaItem,
     val intentSender: IntentSender
-)
+) {
+    val mediaStoreId: Long get() = media.mediaStoreId
+    val contentUri: Uri get() = media.contentUri
+}
 
 data class DeleteLegacyResult(
     val deletedIds: List<Long>,
@@ -26,13 +31,17 @@ data class DeleteLegacyResult(
 object MediaDeleteHelper {
 
     const val DELETE_BATCH_LIMIT = 400
+    private const val VERIFY_CHUNK_SIZE = 250
 
     fun requiresSystemDeleteConfirmation(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
 
     @RequiresApi(Build.VERSION_CODES.R)
-    fun createDeleteIntentSender(contentResolver: ContentResolver, uris: List<Uri>): IntentSender {
+    suspend fun createDeleteIntentSender(
+        contentResolver: ContentResolver,
+        uris: List<Uri>
+    ): IntentSender = withContext(Dispatchers.IO) {
         require(uris.isNotEmpty()) { "Daftar URI untuk dihapus tidak boleh kosong." }
-        return MediaStore.createDeleteRequest(contentResolver, uris).intentSender
+        MediaStore.createDeleteRequest(contentResolver, uris).intentSender
     }
 
     suspend fun deleteLegacy(
@@ -51,8 +60,7 @@ object MediaDeleteHelper {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
                     recoverable.add(
                         RecoverableDeleteItem(
-                            mediaStoreId = item.mediaStoreId,
-                            contentUri = item.contentUri,
+                            media = item,
                             intentSender = sec.userAction.actionIntent.intentSender
                         )
                     )
@@ -73,25 +81,38 @@ object MediaDeleteHelper {
         items: List<LocalMediaItem>,
         recordsById: Map<Long, SyncedItemEntity>,
         liveLookup: suspend (Set<Long>) -> Map<Long, LocalMediaItem>,
-        contentResolver: ContentResolver
+        contentResolver: ContentResolver,
+        maxVerified: Int = Int.MAX_VALUE
     ): List<LocalMediaItem> = withContext(Dispatchers.IO) {
-        if (items.isEmpty()) return@withContext emptyList()
-        val liveById = liveLookup(items.map { it.mediaStoreId }.toSet())
+        if (items.isEmpty() || maxVerified <= 0) return@withContext emptyList()
         val verified = mutableListOf<LocalMediaItem>()
 
-        for (candidate in items) {
-            val live = liveById[candidate.mediaStoreId] ?: continue
-            val record = recordsById[candidate.mediaStoreId] ?: continue
-            if (record.status != SyncStatus.SYNCED) continue
-            if (record.googleMediaItemId.isNullOrBlank()) continue
-            if (record.fingerprint != live.fingerprint) continue
+        for (chunk in items.chunked(VERIFY_CHUNK_SIZE)) {
+            coroutineContext.ensureActive()
+            if (verified.size >= maxVerified) break
+            val liveById = liveLookup(chunk.map { it.mediaStoreId }.toSet())
 
-            val expectedSha = record.contentSha256
-            if (!expectedSha.isNullOrBlank()) {
-                val actualSha = runCatching { ContentHasher.sha256(contentResolver, live.contentUri) }.getOrNull()
+            for (candidate in chunk) {
+                coroutineContext.ensureActive()
+                if (verified.size >= maxVerified) break
+                val live = liveById[candidate.mediaStoreId] ?: continue
+                val record = recordsById[candidate.mediaStoreId] ?: continue
+                if (!DuplicateChecker.isEligibleForFreeUp(live, record)) continue
+
+                val expectedSha = record.contentSha256
+                if (expectedSha.isNullOrBlank()) continue
+                val actualSha = try {
+                    ContentHasher.sha256(contentResolver, live.contentUri) {
+                        coroutineContext.ensureActive()
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    null
+                }
                 if (actualSha != expectedSha) continue
+                verified.add(live)
             }
-            verified.add(live)
         }
         verified
     }

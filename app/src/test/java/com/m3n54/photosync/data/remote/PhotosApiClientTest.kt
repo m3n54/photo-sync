@@ -82,7 +82,7 @@ class PhotosApiClientTest {
                 .addHeader("X-Goog-Upload-Chunk-Granularity", "4")
         )
         // 2. chunk 0..3 -> 308 Resume Incomplete
-        server.enqueue(MockResponse().setResponseCode(308))
+        server.enqueue(MockResponse().setResponseCode(308).addHeader("X-Goog-Upload-Size-Received", "4"))
         // 3. chunk 4..7 -> simulated 503 transient interruption
         server.enqueue(MockResponse().setResponseCode(503).setBody("try again"))
         // 4. resume query reports 4 bytes already received
@@ -92,7 +92,7 @@ class PhotosApiClientTest {
                 .addHeader("X-Goog-Upload-Size-Received", "4")
         )
         // 5. re-upload chunk 4..7 -> 308
-        server.enqueue(MockResponse().setResponseCode(308))
+        server.enqueue(MockResponse().setResponseCode(308).addHeader("X-Goog-Upload-Size-Received", "8"))
         // 6. final chunk 8..9 -> 200 final token
         server.enqueue(MockResponse().setResponseCode(200).setBody("final-upload-token"))
 
@@ -289,5 +289,60 @@ class PhotosApiClientTest {
         )
 
         client.uploadResumable("tok", Uri.fromFile(sampleFile), "empty_final.jpg", "image/jpeg", 4L)
+    }
+
+    @Test
+    fun uploadResumableHandlesHttp200ScottyActivePartialAndCancelledStatuses() = runTest {
+        val sampleFile = File(context.cacheDir, "scotty_200.bin").apply {
+            writeBytes("ABCDEFGH".toByteArray()) // 8 bytes, chunk=4
+        }
+        val base = server.url("/").toString().trimEnd('/')
+
+        // Case 1: HTTP 200 with X-Goog-Upload-Status: active & partial received=2 on first chunk
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-URL", "$base/up/session-scotty-1")
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-Status", "active")
+                .addHeader("X-Goog-Upload-Size-Received", "2")
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-Status", "active")
+                .addHeader("X-Goog-Upload-Size-Received", "6")
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-Status", "final")
+                .setBody("scotty-final-tok")
+        )
+
+        val result = client.uploadResumable("tok", Uri.fromFile(sampleFile), "scotty.bin", "image/jpeg", 8L)
+        assertEquals("scotty-final-tok", result.uploadToken)
+        assertEquals(64, result.contentSha256.length)
+
+        // Case 2: HTTP 200 with X-Goog-Upload-Status: cancelled -> throws TransientApiException
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-URL", "$base/up/session-scotty-2")
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-Status", "cancelled")
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-Status", "cancelled")
+        )
+
+        var threwTransient = false
+        try {
+            client.uploadResumable("tok", Uri.fromFile(sampleFile), "scotty2.bin", "image/jpeg", 8L)
+        } catch (_: TransientApiException) {
+            threwTransient = true
+        }
+        assertTrue(threwTransient)
     }
 }

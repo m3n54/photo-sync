@@ -2,16 +2,24 @@ package com.m3n54.photosync.auth
 
 import net.openid.appauth.browser.BrowserDescriptor
 import net.openid.appauth.browser.BrowserMatcher
+import net.openid.appauth.browser.Browsers
 
-class NonChromeBrowserMatcher : BrowserMatcher {
+class NonChromeBrowserMatcher(
+    private val additionalSignaturePins: Map<String, Set<String>> = emptyMap()
+) : BrowserMatcher {
 
     override fun matches(descriptor: BrowserDescriptor): Boolean {
         val pkg = descriptor.packageName
         if (pkg in CHROME_PACKAGES) return false
-        return pkg in TRUSTED_PACKAGES
+        if (pkg !in TRUSTED_PACKAGES) return false
+        val sigs = descriptor.signatureHashes
+        if (sigs.isNullOrEmpty()) return false
+        val pinned = additionalSignaturePins[pkg] ?: VERIFIED_SIGNATURE_PINS[pkg]
+        if (pinned != null) {
+            return sigs.any { it in pinned }
+        }
+        return true
     }
-
-    fun isPreferredOpera(packageName: String): Boolean = packageName in OPERA_PACKAGES
 
     fun selectBestBrowser(browsers: List<BrowserDescriptor>): BrowserDescriptor? {
         val eligible = browsers.filter { matches(it) }
@@ -60,5 +68,10 @@ class NonChromeBrowserMatcher : BrowserMatcher {
         )
 
         val TRUSTED_PACKAGES: Set<String> = (OPERA_PACKAGES + TRUSTED_FALLBACK_PACKAGES).toSet()
+
+        val VERIFIED_SIGNATURE_PINS: Map<String, Set<String>> = mapOf(
+            Browsers.Firefox.PACKAGE_NAME to Browsers.Firefox.SIGNATURE_SET,
+            Browsers.SBrowser.PACKAGE_NAME to Browsers.SBrowser.SIGNATURE_SET
+        )
     }
 }

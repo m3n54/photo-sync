@@ -10,7 +10,6 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -23,29 +22,22 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
-import com.m3n54.photosync.data.media.LocalMediaItem
-import com.m3n54.photosync.data.media.MediaDeleteHelper
 import com.m3n54.photosync.data.media.MediaPermissionsHelper
-import com.m3n54.photosync.data.media.RecoverableDeleteItem
 import com.m3n54.photosync.data.update.ApkInstallerHelper
 import com.m3n54.photosync.service.BackupForegroundService
+import com.m3n54.photosync.ui.gallery.FreeUpEvent
 import com.m3n54.photosync.ui.gallery.GalleryScreen
 import com.m3n54.photosync.ui.gallery.GalleryViewModel
+import com.m3n54.photosync.ui.navigation.GalleryRoute
+import com.m3n54.photosync.ui.navigation.SettingsRoute
+import com.m3n54.photosync.ui.navigation.ViewerRoute
 import com.m3n54.photosync.ui.settings.SettingsScreen
 import com.m3n54.photosync.ui.settings.SettingsViewModel
 import com.m3n54.photosync.ui.theme.PhotoSyncTheme
 import com.m3n54.photosync.ui.viewer.MediaViewerScreen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.serialization.Serializable
-
-@Serializable
-object GalleryRoute
-
-@Serializable
-data class ViewerRoute(val mediaId: Long)
-
-@Serializable
-object SettingsRoute
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -57,116 +49,70 @@ class MainActivity : ComponentActivity() {
             PhotoSyncTheme {
                 val navController = rememberNavController()
                 val galleryVm: GalleryViewModel = viewModel(factory = container.viewModelFactory)
-                val settingsVm: SettingsViewModel = viewModel(factory = container.viewModelFactory)
-                val coroutineScope = rememberCoroutineScope()
 
                 var hasMediaPermission by remember {
                     mutableStateOf(MediaPermissionsHelper.hasMediaPermissions(this))
                 }
-                val recoverableQueue = remember { mutableStateListOf<RecoverableDeleteItem>() }
-                var activeRecoverableItem by remember { mutableStateOf<RecoverableDeleteItem?>(null) }
 
                 val permissionLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
                 ) {
                     hasMediaPermission = MediaPermissionsHelper.hasMediaPermissions(this)
                     galleryVm.setPartialAccess(MediaPermissionsHelper.hasPartialMediaPermission(this))
-                    if (hasMediaPermission) {
-                        galleryVm.refreshGallery()
-                    }
-                }
-
-                val authLauncher = rememberLauncherForActivityResult(
-                    ActivityResultContracts.StartActivityForResult()
-                ) { result ->
-                    val data = result.data ?: return@rememberLauncherForActivityResult
-                    settingsVm.handleAuthResponse(data)
                 }
 
                 val deleteLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.StartIntentSenderForResult()
                 ) { result ->
-                    val pending = galleryVm.pendingDeleteIds
-                    if (result.resultCode == Activity.RESULT_OK && pending.isNotEmpty()) {
-                        galleryVm.markLocalDeleted(pending)
-                        Toast.makeText(this, "File lokal berhasil dihapus.", Toast.LENGTH_SHORT).show()
-                    }
-                    galleryVm.pendingDeleteIds = emptyList()
+                    galleryVm.onSystemDeleteResult(result.resultCode == Activity.RESULT_OK)
                 }
 
-                lateinit var launchNextRecoverable: () -> Unit
                 val recoverableDeleteLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.StartIntentSenderForResult()
                 ) { result ->
-                    val current = activeRecoverableItem
-                    activeRecoverableItem = null
-                    if (result.resultCode == Activity.RESULT_OK && current != null) {
-                        coroutineScope.launch {
-                            if (MediaDeleteHelper.deleteSingleLegacyUri(contentResolver, current.contentUri)) {
-                                galleryVm.markLocalDeleted(listOf(current.mediaStoreId))
-                            }
-                            launchNextRecoverable()
-                        }
-                    } else {
-                        launchNextRecoverable()
-                    }
+                    galleryVm.onRecoverableDeleteResult(result.resultCode == Activity.RESULT_OK)
                 }
-                launchNextRecoverable = {
-                    if (recoverableQueue.isNotEmpty()) {
-                        val next = recoverableQueue.removeAt(0)
-                        activeRecoverableItem = next
-                        recoverableDeleteLauncher.launch(IntentSenderRequest.Builder(next.intentSender).build())
+
+                LaunchedEffect(galleryVm) {
+                    galleryVm.freeUpEvents.collect { event ->
+                        when (event) {
+                            is FreeUpEvent.LaunchSystemDelete -> {
+                                runCatching {
+                                    deleteLauncher.launch(
+                                        IntentSenderRequest.Builder(event.intentSender).build()
+                                    )
+                                }.onFailure {
+                                    galleryVm.onSystemDeleteLaunchFailed()
+                                }
+                            }
+                            is FreeUpEvent.LaunchRecoverableDelete -> {
+                                runCatching {
+                                    recoverableDeleteLauncher.launch(
+                                        IntentSenderRequest.Builder(event.intentSender).build()
+                                    )
+                                }.onFailure {
+                                    galleryVm.onRecoverableDeleteLaunchFailed()
+                                }
+                            }
+                            is FreeUpEvent.ShowToast -> {
+                                val text = if (event.formatArgs.isEmpty()) {
+                                    getString(event.messageResId)
+                                } else {
+                                    getString(event.messageResId, *event.formatArgs.toTypedArray())
+                                }
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    text,
+                                    if (event.longDuration) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
                     }
                 }
 
-                val triggerFreeUp: (List<LocalMediaItem>) -> Unit = { rawItems ->
-                    coroutineScope.launch {
-                        val verified = galleryVm.verifyEligibleForDelete(rawItems)
-                        if (verified.isEmpty()) {
-                            Toast.makeText(
-                                this@MainActivity,
-                                "Tidak ada file valid yang lolos verifikasi penghapusan.",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                            galleryVm.refreshGallery()
-                            return@launch
-                        }
-
-                        if (MediaDeleteHelper.requiresSystemDeleteConfirmation()) {
-                            val batch = verified.take(MediaDeleteHelper.DELETE_BATCH_LIMIT)
-                            galleryVm.pendingDeleteIds = batch.map { it.mediaStoreId }
-                            runCatching {
-                                MediaDeleteHelper.createDeleteIntentSender(
-                                    contentResolver,
-                                    batch.map { it.contentUri }
-                                )
-                            }.onSuccess { sender ->
-                                deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
-                            }.onFailure {
-                                galleryVm.pendingDeleteIds = emptyList()
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "Gagal meminta izin penghapusan sistem.",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                                galleryVm.refreshGallery()
-                            }
-                        } else {
-                            val legacyResult = MediaDeleteHelper.deleteLegacy(contentResolver, verified)
-                            if (legacyResult.deletedIds.isNotEmpty()) {
-                                galleryVm.markLocalDeleted(legacyResult.deletedIds)
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "${legacyResult.deletedIds.size} file lokal dihapus.",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                            if (legacyResult.recoverableItems.isNotEmpty()) {
-                                recoverableQueue.clear()
-                                recoverableQueue.addAll(legacyResult.recoverableItems)
-                                launchNextRecoverable()
-                            }
-                        }
+                LaunchedEffect(Unit) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { container.authManager.refreshSession() }
                     }
                 }
 
@@ -177,14 +123,6 @@ class MainActivity : ComponentActivity() {
                     if (granted) {
                         galleryVm.refreshGallery()
                     }
-                    settingsVm.refreshSession()
-                }
-
-                LaunchedEffect(hasMediaPermission) {
-                    galleryVm.setPartialAccess(MediaPermissionsHelper.hasPartialMediaPermission(this@MainActivity))
-                    if (hasMediaPermission) {
-                        galleryVm.refreshGallery()
-                    }
                 }
 
                 NavHost(navController = navController, startDestination = GalleryRoute) {
@@ -193,6 +131,7 @@ class MainActivity : ComponentActivity() {
                         val authSession by container.authManager.authSession.collectAsStateWithLifecycle()
                         GalleryScreen(
                             uiState = galleryState,
+                            syncProgressFlow = galleryVm.syncProgress,
                             isSignedIn = authSession.isSignedIn,
                             hasPermission = hasMediaPermission,
                             onRequestPermission = {
@@ -206,13 +145,13 @@ class MainActivity : ComponentActivity() {
                             onClearSelection = galleryVm::clearSelection,
                             onOpenViewer = { item -> navController.navigate(ViewerRoute(item.mediaStoreId)) },
                             onStartBackup = { ids ->
-                                BackupForegroundService.startBackup(this@MainActivity, ids.toLongArray())
+                                BackupForegroundService.startBackup(this@MainActivity, ids)
                                 galleryVm.clearSelection()
                             },
                             onStopBackup = {
                                 BackupForegroundService.stopActiveUserBackup(this@MainActivity)
                             },
-                            onFreeUpSpace = triggerFreeUp,
+                            onFreeUpSpace = galleryVm::startFreeUp,
                             onDismissBackupSummary = galleryVm::dismissBackupSummary,
                             onSetGridColumns = galleryVm::setGalleryGridColumns,
                             onOpenSettings = { navController.navigate(SettingsRoute) }
@@ -221,22 +160,42 @@ class MainActivity : ComponentActivity() {
                     composable<ViewerRoute> { entry ->
                         val route = entry.toRoute<ViewerRoute>()
                         val galleryState by galleryVm.uiState.collectAsStateWithLifecycle()
+                        val syncProgress by galleryVm.syncProgress.collectAsStateWithLifecycle()
                         val authSession by container.authManager.authSession.collectAsStateWithLifecycle()
                         MediaViewerScreen(
                             items = galleryState.items,
                             initialMediaId = route.mediaId,
                             isSignedIn = authSession.isSignedIn,
-                            isSyncRunning = galleryState.syncProgress.isRunning,
+                            isSyncRunning = syncProgress.isRunning,
+                            isFreeUpInProgress = galleryState.isFreeUpInProgress,
                             onBack = { navController.popBackStack() },
                             onBackupSingle = { id ->
-                                BackupForegroundService.startBackup(this@MainActivity, longArrayOf(id))
+                                BackupForegroundService.startBackup(this@MainActivity, listOf(id))
                             },
                             onRequireSignIn = { navController.navigate(SettingsRoute) },
-                            onDeleteSingle = { item -> triggerFreeUp(listOf(item)) }
+                            onDeleteSingle = { item -> galleryVm.startFreeUp(listOf(item)) }
                         )
                     }
                     composable<SettingsRoute> {
+                        val settingsVm: SettingsViewModel = viewModel(factory = container.viewModelFactory)
                         val settingsState by settingsVm.uiState.collectAsStateWithLifecycle()
+                        val coroutineScope = rememberCoroutineScope()
+
+                        val authLauncher = rememberLauncherForActivityResult(
+                            ActivityResultContracts.StartActivityForResult()
+                        ) { result ->
+                            val data = result.data
+                            if (data != null) {
+                                settingsVm.handleAuthResponse(data)
+                            } else {
+                                container.authManager.dispose()
+                            }
+                        }
+
+                        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                            settingsVm.refreshSession()
+                        }
+
                         SettingsScreen(
                             uiState = settingsState,
                             onBack = { navController.popBackStack() },
@@ -244,8 +203,12 @@ class MainActivity : ComponentActivity() {
                                 coroutineScope.launch {
                                     settingsVm.createAuthIntent()
                                         .onSuccess { authLauncher.launch(it) }
-                                        .onFailure {
-                                            Toast.makeText(this@MainActivity, it.message, Toast.LENGTH_LONG).show()
+                                        .onFailure { err ->
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                err.message ?: getString(R.string.auth_open_browser_error),
+                                                Toast.LENGTH_LONG
+                                            ).show()
                                         }
                                 }
                             },

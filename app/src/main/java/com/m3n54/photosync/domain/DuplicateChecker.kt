@@ -1,29 +1,52 @@
 package com.m3n54.photosync.domain
 
 import com.m3n54.photosync.data.local.SyncStatus
+import com.m3n54.photosync.data.local.SyncedBucketFingerprint
 import com.m3n54.photosync.data.local.SyncedItemEntity
 import com.m3n54.photosync.data.media.LocalMediaItem
 
 data class DuplicateIndex(
     val recordsById: Map<Long, SyncedItemEntity>,
-    val syncedFingerprints: Set<String>
+    val syncedBucketFingerprints: Set<Pair<String, String>>
 ) {
     companion object {
-        fun from(records: List<SyncedItemEntity>): DuplicateIndex {
+        fun from(
+            records: List<SyncedItemEntity>,
+            extraSyncedBucketFingerprints: List<SyncedBucketFingerprint> = emptyList()
+        ): DuplicateIndex {
             val byId = records.associateBy { it.mediaStoreId }
-            val syncedFps = records
-                .asSequence()
-                .filter { it.status == SyncStatus.SYNCED || it.status == SyncStatus.LOCAL_DELETED }
-                .map { it.fingerprint }
-                .toSet()
-            return DuplicateIndex(recordsById = byId, syncedFingerprints = syncedFps)
+            val syncedBucketFps = buildSet {
+                records.forEach { rec ->
+                    if (rec.status == SyncStatus.SYNCED || rec.status == SyncStatus.LOCAL_DELETED) {
+                        add(rec.bucketName to rec.fingerprint)
+                    }
+                }
+                extraSyncedBucketFingerprints.forEach { item ->
+                    add(item.bucketName to item.fingerprint)
+                }
+            }
+            return DuplicateIndex(
+                recordsById = byId,
+                syncedBucketFingerprints = syncedBucketFps
+            )
         }
     }
 }
 
 object DuplicateChecker {
     fun isAlreadySynced(
+        item: LocalMediaItem,
+        index: DuplicateIndex
+    ): Boolean = isAlreadySynced(
+        mediaStoreId = item.mediaStoreId,
+        bucketName = item.bucketName,
+        fingerprint = item.fingerprint,
+        index = index
+    )
+
+    fun isAlreadySynced(
         mediaStoreId: Long,
+        bucketName: String,
         fingerprint: String,
         index: DuplicateIndex
     ): Boolean {
@@ -32,7 +55,7 @@ object DuplicateChecker {
             if (byId.fingerprint != fingerprint) return false
             return byId.status == SyncStatus.SYNCED || byId.status == SyncStatus.LOCAL_DELETED
         }
-        return fingerprint in index.syncedFingerprints
+        return (bucketName to fingerprint) in index.syncedBucketFingerprints
     }
 
     fun isEligibleForFreeUp(
@@ -43,6 +66,7 @@ object DuplicateChecker {
         return record.mediaStoreId == item.mediaStoreId &&
             record.status == SyncStatus.SYNCED &&
             record.fingerprint == item.fingerprint &&
-            !record.googleMediaItemId.isNullOrBlank()
+            !record.googleMediaItemId.isNullOrBlank() &&
+            !record.contentSha256.isNullOrBlank()
     }
 }

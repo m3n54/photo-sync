@@ -18,7 +18,7 @@ object PendingQueueFilter {
         val index = DuplicateIndex.from(records)
         return media.filter { item ->
             isFolderMonitored(item.bucketName, settings) &&
-                !DuplicateChecker.isAlreadySynced(item.mediaStoreId, item.fingerprint, index)
+                !DuplicateChecker.isAlreadySynced(item, index)
         }
     }
 }

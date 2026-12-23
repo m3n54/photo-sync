@@ -76,4 +76,20 @@ class AutoBackupSchedulerTest {
         assertTrue(periodic.isEmpty() || periodic.all { it.state == WorkInfo.State.CANCELLED })
         assertTrue(oneTime.isEmpty() || oneTime.all { it.state == WorkInfo.State.CANCELLED })
     }
+
+    @Test
+    fun enqueueImmediateReplacesStaleConstraintsWhenIdle() {
+        val wm = WorkManager.getInstance(context)
+        BackupProgressBus.resetAll()
+
+        AutoBackupScheduler.enqueueImmediate(context, SyncSettings(wifiOnly = true))
+        val first = wm.getWorkInfosForUniqueWork(AutoBackupScheduler.ONE_TIME_WORK_NAME).get()
+        assertEquals(1, first.size)
+        assertEquals(NetworkType.UNMETERED, first[0].constraints.requiredNetworkType)
+
+        AutoBackupScheduler.enqueueImmediate(context, SyncSettings(wifiOnly = false))
+        val replaced = wm.getWorkInfosForUniqueWork(AutoBackupScheduler.ONE_TIME_WORK_NAME).get()
+        assertEquals(1, replaced.size)
+        assertEquals(NetworkType.CONNECTED, replaced[0].constraints.requiredNetworkType)
+    }
 }

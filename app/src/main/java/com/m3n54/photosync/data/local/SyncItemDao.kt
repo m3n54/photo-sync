@@ -7,6 +7,11 @@ import androidx.room.Query
 import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
+data class SyncedBucketFingerprint(
+    val bucketName: String,
+    val fingerprint: String
+)
+
 @Dao
 interface SyncItemDao {
     @Query("SELECT * FROM synced_items")
@@ -17,6 +22,9 @@ interface SyncItemDao {
 
     @Query("SELECT * FROM synced_items WHERE status = :status")
     suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity>
+
+    @Query("SELECT DISTINCT bucketName, fingerprint FROM synced_items WHERE status IN ('SYNCED', 'LOCAL_DELETED')")
+    suspend fun getSyncedBucketFingerprints(): List<SyncedBucketFingerprint>
 
     @Query("SELECT * FROM synced_items WHERE mediaStoreId IN (:ids)")
     suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity>
@@ -41,6 +49,17 @@ interface SyncItemDao {
         if (ids.isEmpty()) return
         ids.chunked(SQLITE_IN_CHUNK_SIZE).forEach { chunk ->
             updateStatusForIdsChunk(chunk, status, updatedAt)
+        }
+    }
+
+    @Query("UPDATE synced_items SET status = 'LOCAL_DELETED', updatedAt = :updatedAt WHERE mediaStoreId IN (:ids) AND status = 'SYNCED'")
+    suspend fun markSyncedAsLocalDeletedChunk(ids: List<Long>, updatedAt: Long)
+
+    @Transaction
+    suspend fun markSyncedAsLocalDeleted(ids: List<Long>, updatedAt: Long) {
+        if (ids.isEmpty()) return
+        ids.chunked(SQLITE_IN_CHUNK_SIZE).forEach { chunk ->
+            markSyncedAsLocalDeletedChunk(chunk, updatedAt)
         }
     }
 

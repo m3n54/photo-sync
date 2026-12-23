@@ -116,9 +116,25 @@ class SyncPreferencesStore internal constructor(context: Context) {
         @Volatile
         private var INSTANCE: SyncPreferencesStore? = null
 
+        @Volatile
+        private var INSTANCE_APP: Context? = null
+
         fun getInstance(context: Context): SyncPreferencesStore {
-            return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: SyncPreferencesStore(context.applicationContext).also { INSTANCE = it }
+            val app = context.applicationContext
+            val existing = INSTANCE
+            if (existing != null && INSTANCE_APP === app) {
+                return existing
+            }
+            return synchronized(this) {
+                val lockedExisting = INSTANCE
+                if (lockedExisting != null && INSTANCE_APP === app) {
+                    lockedExisting
+                } else {
+                    SyncPreferencesStore(app).also {
+                        INSTANCE_APP = app
+                        INSTANCE = it
+                    }
+                }
             }
         }
     }
