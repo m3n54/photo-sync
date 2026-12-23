@@ -17,44 +17,45 @@ val localProps = Properties().apply {
     if (file.exists()) file.inputStream().use(::load)
 }
 
-val googleClientId = (
-    localProps.getProperty("GOOGLE_CLIENT_ID")?.takeIf { it.isNotBlank() }
-        ?: System.getenv("GOOGLE_CLIENT_ID")
+fun resolveConfigProp(name: String, trimValue: Boolean = true): String {
+    val raw = localProps.getProperty(name)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(name)?.takeIf { it.isNotBlank() }
         ?: ""
-    ).trim()
+    return if (trimValue) raw.trim() else raw
+}
+
+val googleClientId = resolveConfigProp("GOOGLE_CLIENT_ID")
 
 val releaseVersionName = (findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0.0"
-val releaseVersionCode = (findProperty("versionCode") as String?)?.trim()?.toIntOrNull() ?: 1
+val rawVersionCode = (findProperty("versionCode") as String?)?.trim()
+val releaseVersionCode = if (rawVersionCode.isNullOrEmpty()) {
+    1
+} else {
+    rawVersionCode.toIntOrNull()?.takeIf { it >= 1 }
+        ?: error("Invalid -PversionCode '$rawVersionCode': must be an integer >= 1")
+}
+val allowUnsignedRelease = (findProperty("allowUnsignedRelease") as String?)
+    ?.trim()
+    ?.equals("true", ignoreCase = true) == true
 
-val releaseKeystorePath = (
-    localProps.getProperty("RELEASE_KEYSTORE_PATH")
-        ?: System.getenv("RELEASE_KEYSTORE_PATH")
-        ?: ""
-    ).trim()
-val releaseKeystorePassword = (
-    localProps.getProperty("RELEASE_KEYSTORE_PASSWORD")
-        ?: System.getenv("RELEASE_KEYSTORE_PASSWORD")
-        ?: ""
-    )
-val releaseKeyAlias = (
-    localProps.getProperty("RELEASE_KEY_ALIAS")
-        ?: System.getenv("RELEASE_KEY_ALIAS")
-        ?: ""
-    )
-val releaseKeyPassword = (
-    localProps.getProperty("RELEASE_KEY_PASSWORD")
-        ?: System.getenv("RELEASE_KEY_PASSWORD")
-        ?: ""
-    )
+val escapedGoogleClientId = googleClientId
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+
+val releaseKeystorePath = resolveConfigProp("RELEASE_KEYSTORE_PATH")
+val releaseKeystorePassword = resolveConfigProp("RELEASE_KEYSTORE_PASSWORD", trimValue = false)
+val releaseKeyAlias = resolveConfigProp("RELEASE_KEY_ALIAS", trimValue = false)
+val releaseKeyPassword = resolveConfigProp("RELEASE_KEY_PASSWORD", trimValue = false)
 val hasReleaseSigning = releaseKeystorePath.isNotEmpty() &&
     file(releaseKeystorePath).exists() &&
     releaseKeystorePassword.isNotEmpty() &&
     releaseKeyAlias.isNotEmpty() &&
     releaseKeyPassword.isNotEmpty()
 
-val clientIdPrefix = googleClientId.substringBefore(".apps.googleusercontent.com", "").trim()
-val oauthRedirectScheme = if (clientIdPrefix.isNotBlank() && googleClientId.endsWith(".apps.googleusercontent.com")) {
-    "com.googleusercontent.apps.$clientIdPrefix"
+val googleClientIdRegex = Regex("^[0-9]+-[A-Za-z0-9_-]+\\.apps\\.googleusercontent\\.com$")
+val isValidGoogleClientId = googleClientIdRegex.matches(googleClientId)
+val oauthRedirectScheme = if (isValidGoogleClientId) {
+    "com.googleusercontent.apps.${googleClientId.substringBefore(".apps.googleusercontent.com")}"
 } else {
     "com.m3n54.photosync"
 }
@@ -73,7 +74,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["appAuthRedirectScheme"] = oauthRedirectScheme
 
-        buildConfigField("String", "GOOGLE_CLIENT_ID", "\"$googleClientId\"")
+        buildConfigField("String", "GOOGLE_CLIENT_ID", "\"$escapedGoogleClientId\"")
         buildConfigField("String", "OAUTH_REDIRECT_SCHEME", "\"$oauthRedirectScheme\"")
     }
 
@@ -94,6 +95,16 @@ android {
             isShrinkResources = true
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
+            } else if (!allowUnsignedRelease) {
+                gradle.taskGraph.whenReady {
+                    val buildsReleaseArtifact = allTasks.any { task ->
+                        task.project == project &&
+                            task.name in setOf("assembleRelease", "bundleRelease", "packageRelease", "packageReleaseBundle")
+                    }
+                    if (buildsReleaseArtifact) {
+                        error("Release signing config is required when building release artifacts (pass -PallowUnsignedRelease=true only for local/CI R8 verification).")
+                    }
+                }
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
