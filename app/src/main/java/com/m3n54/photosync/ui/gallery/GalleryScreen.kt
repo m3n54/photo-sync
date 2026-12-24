@@ -255,19 +255,9 @@ fun GalleryScreen(
                 }
             }
 
-            val pendingIds = remember(uiState.selectedIds, uiState.eligiblePendingIdSet, uiState.pendingBackupIds) {
-                if (uiState.selectedIds.isEmpty()) {
-                    uiState.pendingBackupIds
-                } else {
-                    uiState.selectedIds.filter { it in uiState.eligiblePendingIdSet }
-                }
-            }
-            val freeUpTargets = remember(uiState.freeUpEligibleItems, uiState.selectedIds) {
-                GalleryStateMapper.selectFreeUpTargets(uiState.freeUpEligibleItems, uiState.selectedIds)
-            }
-            val freeUpBytes = remember(freeUpTargets, uiState.freeUpBytes, uiState.selectedIds) {
-                if (uiState.selectedIds.isNotEmpty()) freeUpTargets.sumOf { it.sizeBytes } else uiState.freeUpBytes
-            }
+            val pendingIds = uiState.activePendingBackupIds
+            val freeUpTargets = uiState.activeFreeUpTargets
+            val freeUpBytes = uiState.activeFreeUpBytes
 
             // Isolated composable collects 250ms sync progress ticks without recomposing LazyVerticalGrid.
             GallerySyncHeaderAndActions(

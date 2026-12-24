@@ -8,8 +8,6 @@ import com.m3n54.photosync.BuildConfig
 import com.m3n54.photosync.R
 import com.m3n54.photosync.auth.AuthStore
 import com.m3n54.photosync.auth.GoogleAuthManager
-import com.m3n54.photosync.data.local.FolderAlbumDao
-import com.m3n54.photosync.data.local.SyncItemDao
 import com.m3n54.photosync.data.local.SyncPreferencesStore
 import com.m3n54.photosync.data.local.SyncSettings
 import com.m3n54.photosync.data.media.MediaCacheRepository
@@ -74,21 +72,15 @@ class SettingsViewModel(
     private val appContext: Context,
     private val authManager: GoogleAuthManager,
     private val authStore: AuthStore,
-    private val syncItemDao: SyncItemDao,
-    private val folderAlbumDao: FolderAlbumDao,
     private val prefsStore: SyncPreferencesStore,
     private val mediaCacheRepo: MediaCacheRepository,
     private val progressBus: BackupProgressBus,
+    private val accountDataCleaner: AccountDataCleaner,
     private val appUpdateClient: AppUpdateClient? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val accountDataCleaner: AccountDataCleaner = AccountDataCleaner(
-        appContext = appContext,
-        authStore = authStore,
-        syncItemDao = syncItemDao,
-        folderAlbumDao = folderAlbumDao,
-        progressBus = progressBus
-    ),
-    private val verifyDownloadedApk: (File) -> Unit = {}
+    private val verifyDownloadedApk: (File) -> Unit = { apkFile ->
+        ApkInstallerHelper.verifyDownloadedApk(appContext, apkFile)
+    }
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -153,6 +145,15 @@ class SettingsViewModel(
 
     suspend fun createAuthIntent(): Result<Intent> = withContext(ioDispatcher) {
         runCatching { authManager.createAuthIntent() }
+    }
+
+    fun onAuthCancelled() {
+        authManager.dispose()
+    }
+
+    override fun onCleared() {
+        authManager.dispose()
+        super.onCleared()
     }
 
     fun handleAuthResponse(intent: Intent) {
@@ -249,7 +250,11 @@ class SettingsViewModel(
 
     fun runAutoBackupNow() {
         val current = prefsStore.currentSettings()
-        AutoBackupScheduler.enqueueImmediate(appContext, current)
+        AutoBackupScheduler.enqueueImmediate(
+            context = appContext,
+            settings = current,
+            isSyncActive = progressBus.isSyncActive()
+        )
         _uiState.update {
             it.copy(
                 statusMessage = appContext.getString(
@@ -262,23 +267,14 @@ class SettingsViewModel(
 
     fun resetSyncHistory() {
         viewModelScope.launch {
-            val acquiredGeneration = progressBus.tryAcquireGeneration()
-            if (acquiredGeneration == null) {
-                _uiState.update {
-                    it.copy(statusMessage = appContext.getString(R.string.settings_status_reset_blocked))
-                }
-                return@launch
-            }
-            try {
-                withContext(ioDispatcher) {
-                    syncItemDao.clearAll()
-                    folderAlbumDao.clearAll()
-                }
-                _uiState.update {
-                    it.copy(statusMessage = appContext.getString(R.string.settings_status_reset_done))
-                }
-            } finally {
-                progressBus.releaseIfGeneration(acquiredGeneration)
+            val resetDone = accountDataCleaner.resetSyncHistoryIfIdle()
+            _uiState.update {
+                it.copy(
+                    statusMessage = appContext.getString(
+                        if (resetDone) R.string.settings_status_reset_done
+                        else R.string.settings_status_reset_blocked
+                    )
+                )
             }
         }
     }

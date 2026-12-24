@@ -63,12 +63,7 @@ object ApkInstallerHelper {
             throw SecurityException("File APK update tidak ditemukan atau kosong.")
         }
         val pm = context.packageManager
-        val signingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            PackageManager.GET_SIGNING_CERTIFICATES
-        } else {
-            @Suppress("DEPRECATION")
-            PackageManager.GET_SIGNATURES
-        }
+        val signingFlags = signingInfoFlags(Build.VERSION.SDK_INT)
         val archiveInfo = getArchivePackageInfo(pm, apkFile.canonicalPath, signingFlags)
         val installedInfo = getInstalledPackageInfo(pm, context.packageName, signingFlags)
         verifyPackageArchiveMetadata(
@@ -76,6 +71,15 @@ object ApkInstallerHelper {
             archiveInfo = archiveInfo,
             installedInfo = installedInfo
         )
+    }
+
+    @Suppress("DEPRECATION")
+    internal fun signingInfoFlags(sdkInt: Int): Int {
+        return if (sdkInt >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
     }
 
     internal fun verifyPackageArchiveMetadata(

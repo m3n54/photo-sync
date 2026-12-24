@@ -146,6 +146,98 @@ class GoogleAuthManagerTest {
     }
 
     @Test
+    fun validateAndExtractIdTokenClaimsRejectsJsonNullSubAndTreatsJsonNullEmailAsNull() {
+        val manager = GoogleAuthManager(
+            context = context,
+            authStore = InMemoryAuthStore(),
+            httpClient = OkHttpClient(),
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+        val clientId = "123-abc.apps.googleusercontent.com"
+        val futureExp = (System.currentTimeMillis() / 1000L) + 3600L
+
+        fun jwtWithRawPayload(payloadJson: String): String {
+            val header = android.util.Base64.encodeToString(
+                """{"alg":"RS256","typ":"JWT"}""".toByteArray(),
+                android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+            )
+            val payload = android.util.Base64.encodeToString(
+                payloadJson.toByteArray(),
+                android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+            )
+            return "$header.$payload.sig"
+        }
+
+        val nullEmailJwt = jwtWithRawPayload(
+            """{"iss":"https://accounts.google.com","aud":"$clientId","exp":$futureExp,"sub":"sub-real","email":null}"""
+        )
+        val claims = manager.validateAndExtractIdTokenClaims(nullEmailJwt, clientId, null)
+        assertEquals("sub-real", claims.sub)
+        assertNull(claims.email)
+
+        val nullSubJwt = jwtWithRawPayload(
+            """{"iss":"https://accounts.google.com","aud":"$clientId","exp":$futureExp,"sub":null,"email":"a@b.com"}"""
+        )
+        var threwForNullSub = false
+        try {
+            manager.validateAndExtractIdTokenClaims(nullSubJwt, clientId, null)
+        } catch (_: IllegalStateException) {
+            threwForNullSub = true
+        }
+        assertTrue(threwForNullSub)
+        manager.dispose()
+    }
+
+    @Test
+    fun handleAuthResponseAbortsAccountSwitchWhenPreviousSyncIsNotIdle() = runTest {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val serviceConfig = AuthorizationServiceConfiguration(
+            Uri.parse("$baseUrl/auth"),
+            Uri.parse("$baseUrl/token")
+        )
+        val authReq = AuthorizationRequest.Builder(
+            serviceConfig,
+            "123-abc.apps.googleusercontent.com",
+            ResponseTypeValues.CODE,
+            Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect")
+        ).build()
+        val authResp = AuthorizationResponse.Builder(authReq).setAuthorizationCode("code-2").build()
+        val idToken = buildTestIdToken(
+            sub = "sub-account-b",
+            email = "b@example.com",
+            aud = "123-abc.apps.googleusercontent.com",
+            nonce = authReq.nonce
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "application/json")
+                .setBody(
+                    """{"access_token":"b-at","refresh_token":"b-rt","token_type":"Bearer","expires_in":3600,"id_token":"$idToken"}"""
+                )
+        )
+
+        val store = seedSignedInStore(baseUrl)
+        val manager = GoogleAuthManager(
+            context = context,
+            authStore = store,
+            httpClient = OkHttpClient(),
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+        val result = manager.handleAuthResponse(
+            intent = authResp.toIntent(),
+            onBeforePublishAccountSwitch = { false }
+        )
+
+        assertTrue(result.isFailure)
+        assertEquals("sub-123", store.loadAccountSub())
+        assertEquals("user@example.com", store.loadUserEmail())
+        assertTrue(store.hasPendingAccountDbWipe())
+        manager.dispose()
+    }
+
+    @Test
     fun forcesSingleRefreshWhenBlockThrows401BeforeLocalExpiry() = runTest {
         val baseUrl = server.url("/").toString().trimEnd('/')
         server.enqueue(

@@ -8,13 +8,10 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.work.WorkManager
-import com.m3n54.photosync.PhotoSyncApp
 import com.m3n54.photosync.R
 import com.m3n54.photosync.data.media.MediaPermissionsHelper
-import com.m3n54.photosync.domain.DuplicateChecker
-import com.m3n54.photosync.domain.DuplicateIndex
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -35,23 +32,24 @@ class BackupForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val activeJob = AtomicReference<Job?>(null)
     private val latestStartId = AtomicInteger(0)
+    private val lastWakeLockRenewElapsedMs = AtomicLong(0L)
     private val stateLock = Any()
 
-    internal var dispatcher: CoroutineDispatcher = Dispatchers.IO
-    internal var syncExecutor: (suspend (targetIds: Set<Long>, onBeforeCoordinator: () -> Unit) -> Boolean)? = null
+    private fun serviceHost(): BackupServiceHost = applicationContext as BackupServiceHost
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         synchronized(stateLock) {
             latestStartId.set(startId)
+            val host = serviceHost()
+            val progressBus = host.backupProgressBus()
 
             if (intent?.action == ACTION_STOP) {
-                BackupProgressBus.requestStop()
+                progressBus.requestStop()
                 val runningJob = activeJob.get()
-                if (runningJob != null && runningJob.isActive) {
-                    // Let the job's finally block finish NonCancellable cleanup, release locks,
-                    // then stopForeground and stopSelf(latestStartId).
+                if (runningJob != null && !runningJob.isCompleted) {
+                    // Wait for the job's finally block to finish NonCancellable cleanup and release locks.
                     runningJob.cancel()
                 } else {
                     activeJob.set(null)
@@ -62,9 +60,7 @@ class BackupForegroundService : Service() {
             }
 
             val requestId = intent?.getLongExtra(EXTRA_REQUEST_ID, -1L) ?: -1L
-            val queuedIds = if (requestId >= 0L) pendingRequests.remove(requestId) else null
-            val targetIds = queuedIds
-                ?: intent?.getLongArrayExtra(EXTRA_MEDIA_IDS)?.toSet().orEmpty()
+            val targetIds = if (requestId >= 0L) pendingRequests.remove(requestId).orEmpty() else emptySet()
 
             if (activeJob.get()?.isActive == true) {
                 // Do not disturb active sync notification or call stopSelf(latestStartId)
@@ -82,7 +78,7 @@ class BackupForegroundService : Service() {
             val acquiredGeneration = if (targetIds.isEmpty()) {
                 null
             } else {
-                BackupProgressBus.tryAcquireForBackup(initialTotalCount = targetIds.size)
+                progressBus.tryAcquireForBackup(initialTotalCount = targetIds.size)
             }
             val notifId = if (acquiredGeneration != null) {
                 BackupNotificationHelper.NOTIFICATION_ID
@@ -105,52 +101,22 @@ class BackupForegroundService : Service() {
                 return START_NOT_STICKY
             }
 
+            val runner = host.backupServiceRunner()
             var ranNonEmptyQueue = false
             val handedOff = AtomicBoolean(false)
             lateinit var job: Job
-            job = scope.launch(dispatcher, start = CoroutineStart.LAZY) {
+            job = scope.launch(runner.dispatcher, start = CoroutineStart.LAZY) {
                 val wakeLock = acquireWakeLock()
                 val wifiLock = acquireWifiLock()
                 try {
-                    val customExecutor = syncExecutor
-                    if (customExecutor != null) {
-                        ranNonEmptyQueue = customExecutor(targetIds) {
-                            handedOff.set(true)
-                        }
-                    } else {
-                        val container = (applicationContext as PhotoSyncApp).container
-                        container.accountDataCleaner.awaitStartupClean()
-                        val expectedEpoch = container.authManager.currentEpoch()
-                        val selectedMedia = container.mediaRepo.loadMediaByIds(targetIds)
-                        if (container.authManager.currentEpoch() != expectedEpoch ||
-                            BackupProgressBus.currentGeneration() != acquiredGeneration
-                        ) {
-                            return@launch
-                        }
-                        val dao = container.database.syncItemDao()
-                        val index = DuplicateIndex.from(
-                            records = dao.getByIds(targetIds.toList()),
-                            extraSyncedBucketFingerprints = dao.getSyncedBucketFingerprints()
-                        )
-                        val queue = selectedMedia.filter {
-                            !DuplicateChecker.isAlreadySynced(it, index)
-                        }
-                        val coordinator = container.syncRunCoordinator
-                        ranNonEmptyQueue = queue.isNotEmpty()
-                        handedOff.set(true)
-                        coordinator.runWithExistingLock(
-                            queue = queue,
-                            expectedEpoch = expectedEpoch,
-                            expectedBusGeneration = acquiredGeneration,
-                            onProgressUpdate = { progress ->
-                                if (progress.isRunning) {
-                                    renewWakeLock(wakeLock)
-                                }
-                            }
-                        )
-                    }
+                    ranNonEmptyQueue = runner.execute(
+                        targetIds = targetIds,
+                        acquiredGeneration = acquiredGeneration,
+                        onBeforeCoordinator = { handedOff.set(true) },
+                        onRunningProgress = { renewWakeLockIfDue(wakeLock) }
+                    )
                 } finally {
-                    BackupProgressBus.clearStopTarget(job)
+                    progressBus.clearStopTarget(job)
                     runCatching { if (wifiLock?.isHeld == true) wifiLock.release() }
                     runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
                     synchronized(stateLock) {
@@ -164,18 +130,18 @@ class BackupForegroundService : Service() {
                 }
             }
             activeJob.set(job)
-            BackupProgressBus.registerStopTarget(job)
+            progressBus.registerStopTarget(job)
             job.invokeOnCompletion {
                 synchronized(stateLock) {
                     activeJob.compareAndSet(job, null)
                 }
                 if (!handedOff.get()) {
-                    BackupProgressBus.releaseIfGeneration(acquiredGeneration)
+                    progressBus.releaseIfGeneration(acquiredGeneration)
                 }
             }
             val started = job.start()
             if (!started) {
-                BackupProgressBus.clearStopTarget(job)
+                progressBus.clearStopTarget(job)
                 activeJob.compareAndSet(job, null)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf(latestStartId.get())
@@ -187,7 +153,7 @@ class BackupForegroundService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         synchronized(stateLock) {
             activeJob.getAndSet(null)?.cancel()
-            val progress = BackupProgressBus.progress.value
+            val progress = serviceHost().backupProgressBus().progress.value
             val behavior = if (progress.isRunning) STOP_FOREGROUND_REMOVE else STOP_FOREGROUND_DETACH
             stopForeground(behavior)
             stopSelf(latestStartId.get())
@@ -208,13 +174,19 @@ class BackupForegroundService : Service() {
             pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhotoSync:BackupWakeLock").apply {
                 setReferenceCounted(false)
                 acquire(WAKELOCK_TIMEOUT_MS)
+                lastWakeLockRenewElapsedMs.set(SystemClock.elapsedRealtime())
             }
         }.getOrNull()
     }
 
-    private fun renewWakeLock(wakeLock: PowerManager.WakeLock?) {
+    private fun renewWakeLockIfDue(wakeLock: PowerManager.WakeLock?) {
+        if (wakeLock == null) return
+        val now = SystemClock.elapsedRealtime()
+        val last = lastWakeLockRenewElapsedMs.get()
+        if (now - last < WAKELOCK_RENEW_INTERVAL_MS) return
+        if (!lastWakeLockRenewElapsedMs.compareAndSet(last, now)) return
         runCatching {
-            if (wakeLock != null && wakeLock.isHeld) {
+            if (wakeLock.isHeld) {
                 wakeLock.acquire(WAKELOCK_TIMEOUT_MS)
             }
         }
@@ -237,12 +209,12 @@ class BackupForegroundService : Service() {
     }
 
     companion object {
-        private const val EXTRA_MEDIA_IDS = "extra_media_ids"
-        private const val EXTRA_REQUEST_ID = "extra_request_id"
-        private const val ACTION_STOP = "com.m3n54.photosync.action.STOP_BACKUP"
+        internal const val EXTRA_REQUEST_ID = "extra_request_id"
+        internal const val ACTION_STOP = "com.m3n54.photosync.action.STOP_BACKUP"
         private const val TRANSIENT_NOTIFICATION_ID = 1003
         private const val WAKELOCK_TIMEOUT_MS = 30L * 60L * 1000L
-        private const val MAX_QUEUED_REQUESTS = 8
+        private const val WAKELOCK_RENEW_INTERVAL_MS = 10L * 60L * 1000L
+        internal const val MAX_QUEUED_REQUESTS = 8
 
         private val requestIdGenerator = AtomicLong(1L)
         private val pendingRequests = ConcurrentHashMap<Long, Set<Long>>()
@@ -252,21 +224,31 @@ class BackupForegroundService : Service() {
             enqueueAndStart(context, mediaIds.toSet())
         }
 
-        fun startBackup(context: Context, mediaIds: LongArray) {
-            if (mediaIds.isEmpty()) return
-            enqueueAndStart(context, mediaIds.toSet())
-        }
-
-        private fun enqueueAndStart(context: Context, targetSet: Set<Long>) {
-            if (pendingRequests.size >= MAX_QUEUED_REQUESTS) {
-                pendingRequests.clear()
+        internal fun enqueueRequestForIntent(context: Context, targetSet: Set<Long>): Pair<Long, Intent> {
+            while (pendingRequests.size >= MAX_QUEUED_REQUESTS) {
+                val oldestKey = pendingRequests.keys.minOrNull() ?: break
+                pendingRequests.remove(oldestKey)
             }
             val reqId = requestIdGenerator.getAndIncrement()
             pendingRequests[reqId] = targetSet
             val intent = Intent(context, BackupForegroundService::class.java)
                 .putExtra(EXTRA_REQUEST_ID, reqId)
+            return reqId to intent
+        }
+
+        internal fun pendingRequestCount(): Int = pendingRequests.size
+
+        internal fun clearPendingRequests() {
+            pendingRequests.clear()
+        }
+
+        private fun enqueueAndStart(context: Context, targetSet: Set<Long>) {
+            val (reqId, intent) = enqueueRequestForIntent(context, targetSet)
             try {
-                context.startForegroundService(intent)
+                val component = context.startForegroundService(intent)
+                if (component == null) {
+                    pendingRequests.remove(reqId)
+                }
             } catch (err: Exception) {
                 pendingRequests.remove(reqId)
                 throw err
@@ -274,15 +256,16 @@ class BackupForegroundService : Service() {
         }
 
         fun stopBackup(context: Context) {
-            BackupProgressBus.requestStop()
+            (context.applicationContext as? BackupServiceHost)?.backupProgressBus()?.requestStop()
             val intent = Intent(context, BackupForegroundService::class.java).setAction(ACTION_STOP)
             runCatching { context.startService(intent) }
         }
 
         fun stopActiveUserBackup(context: Context) {
             val appContext = context.applicationContext
-            val wasActive = BackupProgressBus.isSyncActive()
-            BackupProgressBus.requestStop()
+            val bus = (appContext as? BackupServiceHost)?.backupProgressBus()
+            val wasActive = bus?.isSyncActive() == true
+            bus?.requestStop()
             runCatching {
                 WorkManager.getInstance(appContext)
                     .cancelUniqueWork(AutoBackupScheduler.ONE_TIME_WORK_NAME)

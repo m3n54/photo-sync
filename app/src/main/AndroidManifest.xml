@@ -22,15 +22,8 @@
         tools:ignore="ScopedStorage" />
 
     <queries>
-        <package android:name="com.opera.browser" />
-        <package android:name="com.opera.mini.native" />
-        <package android:name="com.opera.touch" />
-        <package android:name="com.opera.gx" />
         <package android:name="org.mozilla.firefox" />
-        <package android:name="com.brave.browser" />
-        <package android:name="com.microsoft.emmx" />
         <package android:name="com.sec.android.app.sbrowser" />
-        <package android:name="com.vivaldi.browser" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <category android:name="android.intent.category.BROWSABLE" />

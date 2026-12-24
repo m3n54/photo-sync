@@ -20,7 +20,8 @@ class SyncRunCoordinator(
     private val tokenProvider: AuthTokenProvider,
     private val syncItemDao: SyncItemDao,
     private val folderAlbumDao: FolderAlbumDao,
-    private val apiClient: PhotosRemoteGateway
+    private val apiClient: PhotosRemoteGateway,
+    private val progressBus: BackupProgressBus
 ) {
     suspend fun recoverStaleUploadingRows() {
         syncItemDao.resetStaleStatus(
@@ -37,7 +38,7 @@ class SyncRunCoordinator(
     suspend fun runWithExistingLock(
         queue: List<LocalMediaItem>,
         expectedEpoch: Long = tokenProvider.currentEpoch(),
-        expectedBusGeneration: Long = BackupProgressBus.currentGeneration(),
+        expectedBusGeneration: Long = progressBus.currentGeneration(),
         onProgressUpdate: (SyncProgress) -> Unit = {}
     ): SyncProgress {
         val startEpoch = expectedEpoch
@@ -58,15 +59,15 @@ class SyncRunCoordinator(
         try {
             if (queue.isNotEmpty() &&
                 tokenProvider.currentEpoch() == startEpoch &&
-                BackupProgressBus.currentGeneration() == busGeneration
+                progressBus.currentGeneration() == busGeneration
             ) {
-                if (BackupProgressBus.isStopRequested()) {
+                if (progressBus.isStopRequested()) {
                     lastProgress = SyncProgress(
                         isRunning = false,
                         totalCount = queue.size,
                         stoppedByUser = true
                     )
-                    if (BackupProgressBus.updateIfGeneration(busGeneration, lastProgress)) {
+                    if (progressBus.updateIfGeneration(busGeneration, lastProgress)) {
                         BackupNotificationHelper.notifyProgressIfPermitted(appContext, lastProgress)
                         onProgressUpdate(lastProgress)
                     }
@@ -75,7 +76,7 @@ class SyncRunCoordinator(
                         isRunning = true,
                         totalCount = queue.size
                     )
-                    if (BackupProgressBus.updateIfGeneration(busGeneration, initialRunning)) {
+                    if (progressBus.updateIfGeneration(busGeneration, initialRunning)) {
                         lastProgress = initialRunning
                         onProgressUpdate(initialRunning)
                     }
@@ -83,12 +84,12 @@ class SyncRunCoordinator(
                         val syncJob = launch {
                             engine.syncItems(queue) { progress ->
                                 if (tokenProvider.currentEpoch() == startEpoch) {
-                                    val adjusted = if (!progress.isRunning && BackupProgressBus.isStopRequested()) {
+                                    val adjusted = if (!progress.isRunning && progressBus.isStopRequested()) {
                                         progress.copy(stoppedByUser = true)
                                     } else {
                                         progress
                                     }
-                                    if (BackupProgressBus.updateIfGeneration(busGeneration, adjusted)) {
+                                    if (progressBus.updateIfGeneration(busGeneration, adjusted)) {
                                         lastProgress = adjusted
                                         BackupNotificationHelper.notifyProgressIfPermitted(appContext, adjusted)
                                         onProgressUpdate(adjusted)
@@ -96,15 +97,15 @@ class SyncRunCoordinator(
                                 }
                             }
                         }
-                        BackupProgressBus.registerStopTarget(syncJob)
+                        progressBus.registerStopTarget(syncJob)
                         try {
                             syncJob.join()
                         } finally {
-                            BackupProgressBus.clearStopTarget(syncJob)
+                            progressBus.clearStopTarget(syncJob)
                         }
                     }
                     if (
-                        BackupProgressBus.isStopRequested() &&
+                        progressBus.isStopRequested() &&
                         !lastProgress.stoppedByUser &&
                         tokenProvider.currentEpoch() == startEpoch
                     ) {
@@ -116,7 +117,7 @@ class SyncRunCoordinator(
                             currentBytesTotal = 0L,
                             stoppedByUser = true
                         )
-                        if (BackupProgressBus.updateIfGeneration(busGeneration, stopped)) {
+                        if (progressBus.updateIfGeneration(busGeneration, stopped)) {
                             lastProgress = stopped
                             BackupNotificationHelper.notifyProgressIfPermitted(appContext, stopped)
                             onProgressUpdate(stopped)
@@ -128,12 +129,12 @@ class SyncRunCoordinator(
             withContext(NonCancellable) {
                 try {
                     if (tokenProvider.currentEpoch() == startEpoch &&
-                        BackupProgressBus.currentGeneration() == busGeneration
+                        progressBus.currentGeneration() == busGeneration
                     ) {
                         runCatching { recoverStaleUploadingRows() }
                     }
                 } finally {
-                    BackupProgressBus.releaseIfGeneration(busGeneration)
+                    progressBus.releaseIfGeneration(busGeneration)
                 }
             }
         }

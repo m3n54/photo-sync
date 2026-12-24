@@ -21,6 +21,8 @@ import com.m3n54.photosync.LoopbackTokenEndpointPolicy
 import com.m3n54.photosync.LoopbackUpdateUrlPolicy
 import com.m3n54.photosync.R
 import com.m3n54.photosync.auth.GoogleAuthManager
+import com.m3n54.photosync.auth.GoogleTokenEndpointPolicy
+import com.m3n54.photosync.auth.TokenEndpointPolicy
 import com.m3n54.photosync.buildTestIdToken
 import com.m3n54.photosync.data.local.FolderAlbumEntity
 import com.m3n54.photosync.data.local.SyncDatabase
@@ -32,6 +34,7 @@ import com.m3n54.photosync.data.media.MediaStoreRepository
 import com.m3n54.photosync.data.remote.AppUpdateClient
 import com.m3n54.photosync.data.update.ApkInstallerHelper
 import com.m3n54.photosync.domain.SyncProgress
+import com.m3n54.photosync.service.AccountDataCleaner
 import com.m3n54.photosync.service.BackupProgressBus
 import com.m3n54.photosync.sha256Hex
 import kotlinx.coroutines.CompletableDeferred
@@ -53,6 +56,8 @@ import net.openid.appauth.AuthorizationServiceConfiguration
 import net.openid.appauth.ResponseTypeValues
 import net.openid.appauth.TokenRequest
 import net.openid.appauth.TokenResponse
+import net.openid.appauth.browser.BrowserDescriptor
+import net.openid.appauth.browser.Browsers
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -79,6 +84,7 @@ class SettingsViewModelTest {
     private val dispatcher = UnconfinedTestDispatcher()
     private lateinit var app: Application
     private lateinit var db: SyncDatabase
+    private lateinit var progressBus: BackupProgressBus
 
     @Before
     fun setup() {
@@ -90,35 +96,44 @@ class SettingsViewModelTest {
             .setQueryExecutor { it.run() }
             .setTransactionExecutor { it.run() }
             .build()
-        BackupProgressBus.resetAll()
+        progressBus = BackupProgressBus()
     }
 
     @After
     fun teardown() {
-        BackupProgressBus.resetAll()
+        progressBus.resetAll()
         db.close()
         Dispatchers.resetMain()
     }
 
-    private fun buildVm(): Pair<SettingsViewModel, GoogleAuthManager> {
-        val store = InMemoryAuthStore()
+    private fun buildVm(
+        store: InMemoryAuthStore = InMemoryAuthStore(),
+        httpClient: OkHttpClient = OkHttpClient(),
+        appUpdateClient: AppUpdateClient? = null,
+        tokenEndpointPolicy: TokenEndpointPolicy = LoopbackTokenEndpointPolicy,
+        browsersProvider: () -> List<BrowserDescriptor> = { emptyList() },
+        verifyDownloadedApk: (java.io.File) -> Unit = {}
+    ): Pair<SettingsViewModel, GoogleAuthManager> {
         val auth = GoogleAuthManager(
             context = app,
             authStore = store,
-            httpClient = OkHttpClient(),
+            httpClient = httpClient,
             ioDispatcher = dispatcher,
-            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+            tokenEndpointPolicy = tokenEndpointPolicy,
+            browsersProvider = browsersProvider
         )
+        val cleaner = AccountDataCleaner(app, store, db, progressBus, dispatcher)
         val vm = SettingsViewModel(
             appContext = app,
             authManager = auth,
             authStore = store,
-            syncItemDao = db.syncItemDao(),
-            folderAlbumDao = db.folderAlbumDao(),
             prefsStore = SyncPreferencesStore.getInstance(app),
-            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
-            progressBus = BackupProgressBus,
-            ioDispatcher = dispatcher
+            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher), dispatcher),
+            progressBus = progressBus,
+            accountDataCleaner = cleaner,
+            appUpdateClient = appUpdateClient,
+            ioDispatcher = dispatcher,
+            verifyDownloadedApk = verifyDownloadedApk
         )
         return vm to auth
     }
@@ -164,11 +179,11 @@ class SettingsViewModelTest {
         db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "a1", "Camera", 1L))
 
         val (vm, auth) = buildVm()
-        assertTrue(BackupProgressBus.tryAcquire())
+        assertTrue(progressBus.tryAcquire())
         vm.resetSyncHistory()
         assertEquals(1, db.syncItemDao().getAll().size)
 
-        BackupProgressBus.release()
+        progressBus.release()
         vm.resetSyncHistory()
         assertEquals(0, db.syncItemDao().getAll().size)
         assertEquals(null, db.folderAlbumDao().getByBucket("Camera"))
@@ -199,7 +214,7 @@ class SettingsViewModelTest {
             SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L, "sha-1")
         )
         db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "a1", "Camera", 1L))
-        BackupProgressBus.update(SyncProgress(isRunning = false, completedCount = 3, totalCount = 3))
+        progressBus.update(SyncProgress(isRunning = false, completedCount = 3, totalCount = 3))
 
         val store = InMemoryAuthStore()
         val serviceConfig = AuthorizationServiceConfiguration(
@@ -242,24 +257,17 @@ class SettingsViewModelTest {
                     dbCountAtRevokeCall = db.syncItemDao().getAll().size
                     albumAtRevokeCall = db.folderAlbumDao().getByBucket("Camera")
                 }
-                progressAtRevokeCall = BackupProgressBus.progress.value
+                progressAtRevokeCall = progressBus.progress.value
                 vmRef.viewModelScope.cancel()
                 revokeAttempted.complete(Unit)
                 throw IOException("offline during revoke")
             }
             .build()
 
-        val auth = GoogleAuthManager(app, store, failingClient, ioDispatcher = dispatcher)
-        val vm = SettingsViewModel(
-            appContext = app,
-            authManager = auth,
-            authStore = store,
-            syncItemDao = db.syncItemDao(),
-            folderAlbumDao = db.folderAlbumDao(),
-            prefsStore = SyncPreferencesStore.getInstance(app),
-            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
-            progressBus = BackupProgressBus,
-            ioDispatcher = dispatcher
+        val (vm, auth) = buildVm(
+            store = store,
+            httpClient = failingClient,
+            tokenEndpointPolicy = GoogleTokenEndpointPolicy
         )
         vmRef = vm
         assertTrue(vm.uiState.value.isSignedIn)
@@ -273,7 +281,7 @@ class SettingsViewModelTest {
         assertFalse(vm.uiState.value.isSignedIn)
         assertEquals(0, db.syncItemDao().getAll().size)
         assertNull(db.folderAlbumDao().getByBucket("Camera"))
-        assertEquals(SyncProgress(), BackupProgressBus.progress.value)
+        assertEquals(SyncProgress(), progressBus.progress.value)
         auth.dispose()
     }
 
@@ -316,26 +324,9 @@ class SettingsViewModelTest {
                 SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L, "sha-1")
             )
             db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "a1", "Camera", 1L))
-            BackupProgressBus.update(SyncProgress(isRunning = false, completedCount = 2, totalCount = 2))
+            progressBus.update(SyncProgress(isRunning = false, completedCount = 2, totalCount = 2))
 
-            val auth = GoogleAuthManager(
-                context = app,
-                authStore = store,
-                httpClient = OkHttpClient(),
-                ioDispatcher = dispatcher,
-                tokenEndpointPolicy = LoopbackTokenEndpointPolicy
-            )
-            val vm = SettingsViewModel(
-                appContext = app,
-                authManager = auth,
-                authStore = store,
-                syncItemDao = db.syncItemDao(),
-                folderAlbumDao = db.folderAlbumDao(),
-                prefsStore = SyncPreferencesStore.getInstance(app),
-                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
-                progressBus = BackupProgressBus,
-                ioDispatcher = dispatcher
-            )
+            val (vm, auth) = buildVm(store = store)
 
             vm.handleAuthResponse(authResp.toIntent())
             withTimeout(5_000L) {
@@ -347,7 +338,7 @@ class SettingsViewModelTest {
             assertEquals(0, db.syncItemDao().getAll().size)
             assertNull(db.folderAlbumDao().getByBucket("Camera"))
             assertFalse(store.hasPendingAccountDbWipe())
-            assertEquals(SyncProgress(), BackupProgressBus.progress.value)
+            assertEquals(SyncProgress(), progressBus.progress.value)
             vm.viewModelScope.cancel()
             auth.dispose()
         } finally {
@@ -357,74 +348,21 @@ class SettingsViewModelTest {
 
     @Test
     fun refreshSessionUpdatesResolvedBrowserNameAfterBrowserInstall() = runTest {
-        val (vm, auth) = buildVm()
+        var installedBrowsers: List<BrowserDescriptor> = emptyList()
+        val (vm, auth) = buildVm(browsersProvider = { installedBrowsers })
         assertNull(vm.uiState.value.resolvedBrowserName)
 
-        val operaPkg = "com.opera.browser"
-        val activityComponent = ComponentName(operaPkg, "com.opera.OperaActivity")
-        val serviceComponent = ComponentName(operaPkg, "com.opera.CustomTabsService")
-        val operaAppInfo = ApplicationInfo().apply {
-            packageName = operaPkg
-        }
-        @Suppress("DEPRECATION")
-        val pkgInfo = PackageInfo().apply {
-            packageName = operaPkg
-            versionName = "80.0"
-            applicationInfo = operaAppInfo
-            signatures = arrayOf(Signature("01020304"))
-            activities = arrayOf(
-                ActivityInfo().apply {
-                    packageName = operaPkg
-                    name = activityComponent.className
-                    applicationInfo = operaAppInfo
-                }
+        installedBrowsers = listOf(
+            BrowserDescriptor(
+                Browsers.Firefox.PACKAGE_NAME,
+                Browsers.Firefox.SIGNATURE_SET,
+                "120.0",
+                true
             )
-            services = arrayOf(
-                ServiceInfo().apply {
-                    packageName = operaPkg
-                    name = serviceComponent.className
-                    applicationInfo = operaAppInfo
-                }
-            )
-        }
-        val shadowPm = Shadows.shadowOf(app.packageManager)
-        shadowPm.installPackage(pkgInfo)
-        val browserResolve = ResolveInfo().apply {
-            activityInfo = ActivityInfo().apply {
-                packageName = operaPkg
-                name = activityComponent.className
-                applicationInfo = operaAppInfo
-            }
-            filter = IntentFilter(android.content.Intent.ACTION_VIEW).apply {
-                addCategory(android.content.Intent.CATEGORY_DEFAULT)
-                addCategory(android.content.Intent.CATEGORY_BROWSABLE)
-                addDataScheme("http")
-                addDataScheme("https")
-            }
-        }
-        val browserQueryIntent = android.content.Intent()
-            .setAction(android.content.Intent.ACTION_VIEW)
-            .addCategory(android.content.Intent.CATEGORY_BROWSABLE)
-            .setData(Uri.fromParts("http", "", null))
-        @Suppress("DEPRECATION")
-        shadowPm.addResolveInfoForIntent(browserQueryIntent, browserResolve)
-
-        val customTabsResolve = ResolveInfo().apply {
-            serviceInfo = ServiceInfo().apply {
-                packageName = operaPkg
-                name = serviceComponent.className
-                applicationInfo = operaAppInfo
-            }
-        }
-        @Suppress("DEPRECATION")
-        shadowPm.addResolveInfoForIntent(
-            android.content.Intent(CustomTabsService.ACTION_CUSTOM_TABS_CONNECTION).setPackage(operaPkg),
-            customTabsResolve
         )
-
         vm.refreshSession()
 
-        assertEquals("Opera", vm.uiState.value.resolvedBrowserName)
+        assertEquals("Firefox", vm.uiState.value.resolvedBrowserName)
         vm.viewModelScope.cancel()
         auth.dispose()
     }
@@ -452,20 +390,7 @@ class SettingsViewModelTest {
                 ioDispatcher = dispatcher,
                 urlPolicy = LoopbackUpdateUrlPolicy
             )
-            val store = InMemoryAuthStore()
-            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
-            val vm = SettingsViewModel(
-                appContext = app,
-                authManager = auth,
-                authStore = store,
-                syncItemDao = db.syncItemDao(),
-                folderAlbumDao = db.folderAlbumDao(),
-                prefsStore = SyncPreferencesStore.getInstance(app),
-                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
-                progressBus = BackupProgressBus,
-                appUpdateClient = updateClient,
-                ioDispatcher = dispatcher
-            )
+            val (vm, auth) = buildVm(appUpdateClient = updateClient)
 
             vm.checkForUpdates()
             val available = withTimeout(5_000L) {
@@ -505,20 +430,7 @@ class SettingsViewModelTest {
                 ioDispatcher = dispatcher,
                 urlPolicy = LoopbackUpdateUrlPolicy
             )
-            val store = InMemoryAuthStore()
-            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
-            val vm = SettingsViewModel(
-                appContext = app,
-                authManager = auth,
-                authStore = store,
-                syncItemDao = db.syncItemDao(),
-                folderAlbumDao = db.folderAlbumDao(),
-                prefsStore = SyncPreferencesStore.getInstance(app),
-                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
-                progressBus = BackupProgressBus,
-                appUpdateClient = updateClient,
-                ioDispatcher = dispatcher
-            )
+            val (vm, auth) = buildVm(appUpdateClient = updateClient)
 
             vm.checkForUpdates()
             val finalState = withTimeout(5_000L) {
@@ -544,20 +456,7 @@ class SettingsViewModelTest {
             currentVersionName = "1.0.0",
             ioDispatcher = dispatcher
         )
-        val store = InMemoryAuthStore()
-        val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
-        val vm = SettingsViewModel(
-            appContext = app,
-            authManager = auth,
-            authStore = store,
-            syncItemDao = db.syncItemDao(),
-            folderAlbumDao = db.folderAlbumDao(),
-            prefsStore = SyncPreferencesStore.getInstance(app),
-            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
-            progressBus = BackupProgressBus,
-            appUpdateClient = updateClient,
-            ioDispatcher = dispatcher
-        )
+        val (vm, auth) = buildVm(appUpdateClient = updateClient)
 
         vm.checkForUpdates()
         val errorState = withTimeout(5_000L) {
@@ -592,20 +491,7 @@ class SettingsViewModelTest {
                 ioDispatcher = dispatcher,
                 urlPolicy = LoopbackUpdateUrlPolicy
             )
-            val store = InMemoryAuthStore()
-            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
-            val vm = SettingsViewModel(
-                appContext = app,
-                authManager = auth,
-                authStore = store,
-                syncItemDao = db.syncItemDao(),
-                folderAlbumDao = db.folderAlbumDao(),
-                prefsStore = SyncPreferencesStore.getInstance(app),
-                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
-                progressBus = BackupProgressBus,
-                appUpdateClient = updateClient,
-                ioDispatcher = dispatcher
-            )
+            val (vm, auth) = buildVm(appUpdateClient = updateClient)
 
             vm.checkForUpdates()
             withTimeout(5_000L) {
@@ -670,20 +556,7 @@ class SettingsViewModelTest {
                 ioDispatcher = Dispatchers.IO,
                 urlPolicy = LoopbackUpdateUrlPolicy
             )
-            val store = InMemoryAuthStore()
-            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
-            val vm = SettingsViewModel(
-                appContext = app,
-                authManager = auth,
-                authStore = store,
-                syncItemDao = db.syncItemDao(),
-                folderAlbumDao = db.folderAlbumDao(),
-                prefsStore = SyncPreferencesStore.getInstance(app),
-                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
-                progressBus = BackupProgressBus,
-                appUpdateClient = updateClient,
-                ioDispatcher = dispatcher
-            )
+            val (vm, auth) = buildVm(appUpdateClient = updateClient)
 
             vm.checkForUpdates()
             withTimeout(5_000L) {
@@ -750,22 +623,8 @@ class SettingsViewModelTest {
                 ioDispatcher = Dispatchers.IO,
                 urlPolicy = LoopbackUpdateUrlPolicy
             )
-            val store = InMemoryAuthStore()
-            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
+            val (vm, auth) = buildVm(appUpdateClient = updateClient)
             try {
-                val vm = SettingsViewModel(
-                    appContext = app,
-                    authManager = auth,
-                    authStore = store,
-                    syncItemDao = db.syncItemDao(),
-                    folderAlbumDao = db.folderAlbumDao(),
-                    prefsStore = SyncPreferencesStore.getInstance(app),
-                    mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
-                    progressBus = BackupProgressBus,
-                    appUpdateClient = updateClient,
-                    ioDispatcher = dispatcher
-                )
-
                 vm.checkForUpdates()
                 withTimeout(5_000L) {
                     vm.uiState.first { it.updateState is AppUpdateState.Available }
@@ -805,20 +664,7 @@ class SettingsViewModelTest {
                 ioDispatcher = dispatcher,
                 urlPolicy = LoopbackUpdateUrlPolicy
             )
-            val store = InMemoryAuthStore()
-            val auth = GoogleAuthManager(app, store, OkHttpClient(), ioDispatcher = dispatcher)
-            val vm = SettingsViewModel(
-                appContext = app,
-                authManager = auth,
-                authStore = store,
-                syncItemDao = db.syncItemDao(),
-                folderAlbumDao = db.folderAlbumDao(),
-                prefsStore = SyncPreferencesStore.getInstance(app),
-                mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher)),
-                progressBus = BackupProgressBus,
-                appUpdateClient = updateClient,
-                ioDispatcher = dispatcher
-            )
+            val (vm, auth) = buildVm(appUpdateClient = updateClient)
 
             vm.checkForUpdates()
             val resultState = withTimeout(5_000L) {
@@ -839,9 +685,9 @@ class SettingsViewModelTest {
 
         vm.resetSyncHistory()
 
-        assertFalse(BackupProgressBus.isSyncActive())
-        assertTrue(BackupProgressBus.tryAcquire())
-        BackupProgressBus.release()
+        assertFalse(progressBus.isSyncActive())
+        assertTrue(progressBus.tryAcquire())
+        progressBus.release()
         auth.dispose()
     }
 }

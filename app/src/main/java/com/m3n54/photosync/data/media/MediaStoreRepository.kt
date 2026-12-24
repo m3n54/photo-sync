@@ -6,7 +6,9 @@ import android.net.Uri
 import android.provider.MediaStore
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 
 class MediaStoreRepository(
     private val contentResolver: ContentResolver,
@@ -70,7 +72,7 @@ class MediaStoreRepository(
         combined
     }
 
-    private fun queryCollection(
+    private suspend fun queryCollection(
         collection: Uri,
         isVideo: Boolean,
         defaultMime: String,
@@ -98,6 +100,7 @@ class MediaStoreRepository(
             val modCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
 
             while (cursor.moveToNext()) {
+                coroutineContext.ensureActive()
                 val id = cursor.getLong(idCol)
                 val size = cursor.getLong(sizeCol)
                 if (size <= 0L) continue
@@ -128,7 +131,7 @@ class MediaStoreRepository(
         private const val FULL_SCAN_THRESHOLD = 500
 
         fun extractBuckets(items: List<LocalMediaItem>): List<String> {
-            return items.map { it.bucketName }.distinct().sorted()
+            return items.mapTo(HashSet()) { it.bucketName }.sorted()
         }
     }
 }

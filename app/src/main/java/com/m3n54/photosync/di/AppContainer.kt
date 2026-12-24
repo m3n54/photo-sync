@@ -20,10 +20,14 @@ import com.m3n54.photosync.data.remote.PhotosApiClient
 import com.m3n54.photosync.data.update.ApkInstallerHelper
 import com.m3n54.photosync.service.AccountDataCleaner
 import com.m3n54.photosync.service.AutoBackupWorker
+import com.m3n54.photosync.service.BackupForegroundService
 import com.m3n54.photosync.service.BackupProgressBus
+import com.m3n54.photosync.service.BackupServiceRunner
+import com.m3n54.photosync.service.DefaultBackupServiceRunner
 import com.m3n54.photosync.service.SyncRunCoordinator
 import com.m3n54.photosync.ui.gallery.GalleryViewModel
 import com.m3n54.photosync.ui.settings.SettingsViewModel
+import kotlinx.coroutines.flow.map
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -38,6 +42,7 @@ class AppContainer(context: Context) {
             .build()
     }
 
+    val progressBus: BackupProgressBus by lazy { BackupProgressBus() }
     val database: SyncDatabase by lazy { SyncDatabase.getInstance(appContext) }
     val prefsStore: SyncPreferencesStore by lazy { SyncPreferencesStore.getInstance(appContext) }
     val authStore: AuthStore by lazy { EncryptedAuthStore(appContext) }
@@ -52,7 +57,7 @@ class AppContainer(context: Context) {
             appContext = appContext,
             authStore = authStore,
             database = database,
-            progressBus = BackupProgressBus
+            progressBus = progressBus
         )
     }
 
@@ -62,7 +67,19 @@ class AppContainer(context: Context) {
             tokenProvider = authManager,
             syncItemDao = database.syncItemDao(),
             folderAlbumDao = database.folderAlbumDao(),
-            apiClient = apiClient
+            apiClient = apiClient,
+            progressBus = progressBus
+        )
+    }
+
+    val backupServiceRunner: BackupServiceRunner by lazy {
+        DefaultBackupServiceRunner(
+            accountDataCleaner = accountDataCleaner,
+            authManager = authManager,
+            mediaRepo = mediaRepo,
+            syncItemDao = database.syncItemDao(),
+            syncRunCoordinator = syncRunCoordinator,
+            progressBus = progressBus
         )
     }
 
@@ -77,6 +94,11 @@ class AppContainer(context: Context) {
                     mediaRepo = mediaRepo,
                     prefsStore = prefsStore,
                     contentResolver = appContext.contentResolver,
+                    progressBus = progressBus,
+                    isSignedInSource = authManager.authSession.map { it.isSignedIn },
+                    onRefreshAuthSession = authManager::refreshSession,
+                    onStartBackupAction = { ids -> BackupForegroundService.startBackup(appContext, ids) },
+                    onStopBackupAction = { BackupForegroundService.stopActiveUserBackup(appContext) },
                     authEpochProvider = authManager::currentEpoch,
                     onBeforeReadDb = accountDataCleaner::awaitStartupClean
                 ) as T
@@ -85,13 +107,11 @@ class AppContainer(context: Context) {
                     appContext = appContext,
                     authManager = authManager,
                     authStore = authStore,
-                    syncItemDao = database.syncItemDao(),
-                    folderAlbumDao = database.folderAlbumDao(),
                     prefsStore = prefsStore,
                     mediaCacheRepo = mediaCacheRepo,
-                    progressBus = BackupProgressBus,
-                    appUpdateClient = appUpdateClient,
+                    progressBus = progressBus,
                     accountDataCleaner = accountDataCleaner,
+                    appUpdateClient = appUpdateClient,
                     verifyDownloadedApk = { apkFile ->
                         ApkInstallerHelper.verifyDownloadedApk(appContext, apkFile)
                     }
@@ -117,6 +137,7 @@ class AppContainer(context: Context) {
                     prefsStore = prefsStore,
                     mediaCacheRepo = mediaCacheRepo,
                     syncRunCoordinator = syncRunCoordinator,
+                    progressBus = progressBus,
                     onBeforeReadDb = accountDataCleaner::awaitStartupClean
                 )
                 else -> null

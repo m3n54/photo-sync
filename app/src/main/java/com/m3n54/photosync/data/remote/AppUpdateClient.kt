@@ -68,7 +68,6 @@ internal data class GitHubReleaseResponse(
     @SerialName("tag_name") val tagName: String = "",
     val name: String = "",
     val body: String = "",
-    @SerialName("html_url") val htmlUrl: String = "",
     val draft: Boolean = false,
     val prerelease: Boolean = false,
     val assets: List<GitHubReleaseAsset> = emptyList()
@@ -86,7 +85,6 @@ data class AppUpdateInfo(
     val versionTag: String,
     val releaseName: String,
     val changelog: String,
-    val htmlUrl: String,
     val apkName: String,
     val apkDownloadUrl: String,
     val apkSizeBytes: Long,
@@ -274,7 +272,6 @@ class AppUpdateClient(
                 versionTag = release.tagName,
                 releaseName = release.name.ifBlank { release.tagName },
                 changelog = release.body.trim(),
-                htmlUrl = release.htmlUrl,
                 apkName = apkAsset.name,
                 apkDownloadUrl = apkAsset.browserDownloadUrl,
                 apkSizeBytes = apkAsset.size,
@@ -287,7 +284,7 @@ class AppUpdateClient(
         info: AppUpdateInfo,
         destinationFile: File,
         isStillCurrent: () -> Boolean = { true },
-        verifyDownloadedApk: (File) -> Unit = {},
+        verifyDownloadedApk: (File) -> Unit,
         onProgress: (Int) -> Unit = {}
     ): File = withContext(ioDispatcher) {
         if (!urlPolicy.isAllowed(info.apkDownloadUrl, allowCdnHosts = false)) {

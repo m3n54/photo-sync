@@ -205,8 +205,89 @@ class GalleryViewModelTest {
             assertTrue(partialState.hasPartialMediaAccess)
 
             assertTrue(vm.pendingDeleteIds.isEmpty())
-            vm.pendingDeleteIds = listOf(10L, 20L)
+        } finally {
+            vm.viewModelScope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun pendingDeleteIdsRestoresFromSavedStateHandleAndFreeUpEventsBufferWithoutSubscriber() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        registerFakeMediaProvider(emptyList())
+        val db = buildInMemoryDb(app)
+        val mediaRepo = MediaStoreRepository(app.contentResolver, ioDispatcher = testDispatcher)
+        val cacheRepo = MediaCacheRepository(mediaRepo)
+        val handle = SavedStateHandle(mapOf(GalleryViewModel.KEY_PENDING_DELETE_IDS to longArrayOf(10L, 20L)))
+        val vm = GalleryViewModel(
+            savedStateHandle = handle,
+            syncItemDao = db.syncItemDao(),
+            mediaCacheRepo = cacheRepo,
+            mediaRepo = mediaRepo,
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            contentResolver = app.contentResolver,
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher
+        )
+        try {
             assertEquals(listOf(10L, 20L), vm.pendingDeleteIds)
+
+            // Emit event while NO collector is attached (simulating Activity recreation).
+            vm.onSystemDeleteLaunchFailed()
+            assertTrue(vm.pendingDeleteIds.isEmpty())
+
+            // Re-attaching a collector later must still receive the buffered event.
+            val received = vm.freeUpEvents.first()
+            assertTrue(received is FreeUpEvent.ShowToast)
+        } finally {
+            vm.viewModelScope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun activeSelectionTargetsUpdateInOSelectionWithoutFullScan() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val item1 = sampleItem(10L, "Camera", 1024L)
+        val item2 = sampleItem(20L, "Camera", 2048L)
+        registerFakeMediaProvider(listOf(item1, item2))
+        val db = buildInMemoryDb(app)
+        val mediaRepo = MediaStoreRepository(app.contentResolver, ioDispatcher = testDispatcher)
+        val cacheRepo = MediaCacheRepository(mediaRepo)
+        val vm = GalleryViewModel(
+            savedStateHandle = SavedStateHandle(),
+            syncItemDao = db.syncItemDao(),
+            mediaCacheRepo = cacheRepo,
+            mediaRepo = mediaRepo,
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            contentResolver = app.contentResolver,
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher
+        )
+        try {
+            db.syncItemDao().upsert(
+                SyncedItemEntity(10L, item1.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.SYNCED, "g1", "a1", null, 1L, "sha-10")
+            )
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                vm.uiState.collect {}
+            }
+            vm.refreshGallery()
+            val initial = vm.uiState.first { it.items.size == 2 && it.freeUpEligibleItems.size == 1 }
+            assertEquals(listOf(20L), initial.activePendingBackupIds)
+            assertEquals(listOf(10L), initial.activeFreeUpTargets.map { it.mediaStoreId })
+            assertEquals(1024L, initial.activeFreeUpBytes)
+
+            vm.toggleSelection(20L)
+            val selectedPending = vm.uiState.first { it.selectedIds == setOf(20L) }
+            assertEquals(listOf(20L), selectedPending.activePendingBackupIds)
+            assertTrue(selectedPending.activeFreeUpTargets.isEmpty())
+            assertEquals(0L, selectedPending.activeFreeUpBytes)
+
+            vm.toggleSelection(10L)
+            val selectedBoth = vm.uiState.first { it.selectedIds == setOf(20L, 10L) }
+            assertEquals(listOf(20L), selectedBoth.activePendingBackupIds)
+            assertEquals(listOf(10L), selectedBoth.activeFreeUpTargets.map { it.mediaStoreId })
+            assertEquals(1024L, selectedBoth.activeFreeUpBytes)
         } finally {
             vm.viewModelScope.cancel()
             db.close()

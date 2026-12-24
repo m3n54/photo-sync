@@ -16,6 +16,8 @@ import com.m3n54.photosync.domain.PendingQueueFilter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 
 class AutoBackupWorker(
@@ -26,6 +28,7 @@ class AutoBackupWorker(
     private val prefsStore: SyncPreferencesStore,
     private val mediaCacheRepo: MediaCacheRepository,
     private val syncRunCoordinator: SyncRunCoordinator,
+    private val progressBus: BackupProgressBus,
     private val onBeforeReadDb: suspend () -> Unit = {},
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : CoroutineWorker(appContext, params) {
@@ -56,21 +59,23 @@ class AutoBackupWorker(
         if (!isSignedIn) return Result.success()
         if (!MediaPermissionsHelper.hasMediaPermissions(applicationContext)) return Result.success()
 
-        val acquiredGeneration = BackupProgressBus.tryAcquireForBackup()
+        val acquiredGeneration = progressBus.tryAcquireForBackup()
             ?: return if (runAttemptCount >= MAX_RETRY_ATTEMPTS) Result.failure() else Result.retry()
         val expectedEpoch = authManager.currentEpoch()
+        val workerJob = currentCoroutineContext().job
+        progressBus.registerStopTarget(workerJob)
 
         var handedOffToCoordinator = false
         return try {
             val settings = prefsStore.currentSettings()
             val media = mediaCacheRepo.refresh(force = true)
             if (authManager.currentEpoch() != expectedEpoch ||
-                BackupProgressBus.currentGeneration() != acquiredGeneration
+                progressBus.currentGeneration() != acquiredGeneration
             ) {
                 return Result.success()
             }
-            val records = syncItemDao.getAll()
-            val queue = PendingQueueFilter.selectPendingItems(media, records, settings)
+            val records = syncItemDao.getGalleryRecords()
+            val queue = PendingQueueFilter.selectPendingItemsFromRecords(media, records, settings)
             if (queue.isEmpty()) {
                 return Result.success()
             }
@@ -82,6 +87,7 @@ class AutoBackupWorker(
             } catch (_: Exception) {
                 // Foreground promotion may be denied in background; continue work
             }
+            progressBus.clearStopTarget(workerJob)
             handedOffToCoordinator = true
             val lastProgress = syncRunCoordinator.runWithExistingLock(
                 queue = queue,
@@ -98,8 +104,9 @@ class AutoBackupWorker(
                 else -> Result.success()
             }
         } finally {
+            progressBus.clearStopTarget(workerJob)
             if (!handedOffToCoordinator) {
-                BackupProgressBus.releaseIfGeneration(acquiredGeneration)
+                progressBus.releaseIfGeneration(acquiredGeneration)
             }
         }
     }

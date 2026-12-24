@@ -24,7 +24,6 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.m3n54.photosync.data.media.MediaPermissionsHelper
 import com.m3n54.photosync.data.update.ApkInstallerHelper
-import com.m3n54.photosync.service.BackupForegroundService
 import com.m3n54.photosync.ui.gallery.FreeUpEvent
 import com.m3n54.photosync.ui.gallery.GalleryScreen
 import com.m3n54.photosync.ui.gallery.GalleryViewModel
@@ -111,9 +110,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 LaunchedEffect(Unit) {
-                    withContext(Dispatchers.IO) {
-                        runCatching { container.authManager.refreshSession() }
-                    }
+                    galleryVm.refreshAuthSession()
                 }
 
                 LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -128,11 +125,11 @@ class MainActivity : ComponentActivity() {
                 NavHost(navController = navController, startDestination = GalleryRoute) {
                     composable<GalleryRoute> {
                         val galleryState by galleryVm.uiState.collectAsStateWithLifecycle()
-                        val authSession by container.authManager.authSession.collectAsStateWithLifecycle()
+                        val isSignedIn by galleryVm.isSignedIn.collectAsStateWithLifecycle()
                         GalleryScreen(
                             uiState = galleryState,
                             syncProgressFlow = galleryVm.syncProgress,
-                            isSignedIn = authSession.isSignedIn,
+                            isSignedIn = isSignedIn,
                             hasPermission = hasMediaPermission,
                             onRequestPermission = {
                                 permissionLauncher.launch(MediaPermissionsHelper.requiredPermissions())
@@ -145,12 +142,9 @@ class MainActivity : ComponentActivity() {
                             onClearSelection = galleryVm::clearSelection,
                             onOpenViewer = { item -> navController.navigate(ViewerRoute(item.mediaStoreId)) },
                             onStartBackup = { ids ->
-                                BackupForegroundService.startBackup(this@MainActivity, ids)
-                                galleryVm.clearSelection()
+                                galleryVm.startBackup(ids, clearCurrentSelection = true)
                             },
-                            onStopBackup = {
-                                BackupForegroundService.stopActiveUserBackup(this@MainActivity)
-                            },
+                            onStopBackup = galleryVm::stopBackup,
                             onFreeUpSpace = galleryVm::startFreeUp,
                             onDismissBackupSummary = galleryVm::dismissBackupSummary,
                             onSetGridColumns = galleryVm::setGalleryGridColumns,
@@ -160,18 +154,16 @@ class MainActivity : ComponentActivity() {
                     composable<ViewerRoute> { entry ->
                         val route = entry.toRoute<ViewerRoute>()
                         val galleryState by galleryVm.uiState.collectAsStateWithLifecycle()
-                        val syncProgress by galleryVm.syncProgress.collectAsStateWithLifecycle()
-                        val authSession by container.authManager.authSession.collectAsStateWithLifecycle()
+                        val isSyncRunning by galleryVm.isSyncRunning.collectAsStateWithLifecycle()
+                        val isSignedIn by galleryVm.isSignedIn.collectAsStateWithLifecycle()
                         MediaViewerScreen(
                             items = galleryState.items,
                             initialMediaId = route.mediaId,
-                            isSignedIn = authSession.isSignedIn,
-                            isSyncRunning = syncProgress.isRunning,
+                            isSignedIn = isSignedIn,
+                            isSyncRunning = isSyncRunning,
                             isFreeUpInProgress = galleryState.isFreeUpInProgress,
                             onBack = { navController.popBackStack() },
-                            onBackupSingle = { id ->
-                                BackupForegroundService.startBackup(this@MainActivity, listOf(id))
-                            },
+                            onBackupSingle = { id -> galleryVm.startBackup(listOf(id)) },
                             onRequireSignIn = { navController.navigate(SettingsRoute) },
                             onDeleteSingle = { item -> galleryVm.startFreeUp(listOf(item)) }
                         )
@@ -188,7 +180,7 @@ class MainActivity : ComponentActivity() {
                             if (data != null) {
                                 settingsVm.handleAuthResponse(data)
                             } else {
-                                container.authManager.dispose()
+                                settingsVm.onAuthCancelled()
                             }
                         }
 
@@ -202,7 +194,17 @@ class MainActivity : ComponentActivity() {
                             onLoginViaOpera = {
                                 coroutineScope.launch {
                                     settingsVm.createAuthIntent()
-                                        .onSuccess { authLauncher.launch(it) }
+                                        .onSuccess { authIntent ->
+                                            runCatching { authLauncher.launch(authIntent) }
+                                                .onFailure { err ->
+                                                    settingsVm.onAuthCancelled()
+                                                    Toast.makeText(
+                                                        this@MainActivity,
+                                                        err.message ?: getString(R.string.auth_open_browser_error),
+                                                        Toast.LENGTH_LONG
+                                                    ).show()
+                                                }
+                                        }
                                         .onFailure { err ->
                                             Toast.makeText(
                                                 this@MainActivity,
@@ -233,10 +235,18 @@ class MainActivity : ComponentActivity() {
                                         settingsVm.notifyInstallError(getString(R.string.settings_update_install_error))
                                     }
                                 } else {
-                                    runCatching {
-                                        startActivity(ApkInstallerHelper.createInstallIntent(this@MainActivity, apkFile))
-                                    }.onFailure {
-                                        settingsVm.notifyInstallError(getString(R.string.settings_update_install_error))
+                                    coroutineScope.launch {
+                                        runCatching {
+                                            withContext(Dispatchers.IO) {
+                                                ApkInstallerHelper.createInstallIntent(this@MainActivity, apkFile)
+                                            }
+                                        }.onSuccess { installIntent ->
+                                            runCatching { startActivity(installIntent) }.onFailure {
+                                                settingsVm.notifyInstallError(getString(R.string.settings_update_install_error))
+                                            }
+                                        }.onFailure {
+                                            settingsVm.notifyInstallError(getString(R.string.settings_update_install_error))
+                                        }
                                     }
                                 }
                             },

@@ -14,7 +14,7 @@
     <string name="action_backup_count">Backup (%1$d)</string>
     <string name="action_stop_backup">Hentikan</string>
     <string name="action_free_up_count">Free up (%1$d)</string>
-    <string name="action_login_opera_first">Login Opera Dulu</string>
+    <string name="action_login_opera_first">Login Akun Dulu</string>
 
     <string name="permission_gallery_prompt">Izinkan akses galeri foto &amp; video untuk mulai mem-backup.</string>
     <string name="permission_grant_gallery">Berikan Izin Galeri</string>
@@ -31,7 +31,7 @@
 
     <string name="sync_progress_uploading">Mengunggah %1$d/%2$d: %3$s</string>
     <string name="sync_progress_uploading_percent">Mengunggah %1$d/%2$d (%3$d%%): %4$s</string>
-    <string name="sync_auth_expired_banner">Sesi Google kedaluwarsa. Login ulang via Opera.</string>
+    <string name="sync_auth_expired_banner">Sesi Google kedaluwarsa. Login ulang di Pengaturan.</string>
     <string name="sync_summary_done">Backup selesai: %1$d berhasil, %2$d gagal</string>
     <string name="sync_summary_stopped">Backup dihentikan: %1$d berhasil, %2$d gagal</string>
 
@@ -59,7 +59,7 @@
     <string name="settings_account_active_fallback">Akun aktif</string>
     <string name="settings_account_not_signed_in">Belum login (OAuth akan dibuka lewat browser non-Chrome tepercaya)</string>
     <string name="settings_browser_selected">Browser OAuth terpilih: %1$s</string>
-    <string name="settings_browser_missing">Tidak ditemukan browser non-Chrome tepercaya (install Opera terlebih dahulu).</string>
+    <string name="settings_browser_missing">Tidak ditemukan browser non-Chrome terverifikasi (install Firefox atau Samsung Internet terlebih dahulu).</string>
     <string name="settings_btn_switch_account">Ganti / Login Ulang</string>
     <string name="settings_btn_login_browser">Login via %1$s</string>
     <string name="settings_btn_sign_out">Keluar</string>
@@ -125,7 +125,7 @@
     <string name="notif_channel_name">Progres Backup Foto</string>
     <string name="notif_preparing">Menyiapkan backup…</string>
     <string name="notif_auto_backup_running">Auto-backup berjalan…</string>
-    <string name="notif_auth_expired">Sesi login kedaluwarsa. Buka app untuk login ulang via Opera.</string>
+    <string name="notif_auth_expired">Sesi login kedaluwarsa. Buka app untuk login ulang.</string>
     <string name="notif_finished">Selesai: %1$d berhasil, %2$d gagal</string>
     <string name="notif_stopped">Dihentikan: %1$d berhasil, %2$d gagal</string>
 </resources>

@@ -4,9 +4,7 @@ import net.openid.appauth.browser.BrowserDescriptor
 import net.openid.appauth.browser.BrowserMatcher
 import net.openid.appauth.browser.Browsers
 
-class NonChromeBrowserMatcher(
-    private val additionalSignaturePins: Map<String, Set<String>> = emptyMap()
-) : BrowserMatcher {
+class NonChromeBrowserMatcher : BrowserMatcher {
 
     override fun matches(descriptor: BrowserDescriptor): Boolean {
         val pkg = descriptor.packageName
@@ -14,16 +12,13 @@ class NonChromeBrowserMatcher(
         if (pkg !in TRUSTED_PACKAGES) return false
         val sigs = descriptor.signatureHashes
         if (sigs.isNullOrEmpty()) return false
-        val pinned = additionalSignaturePins[pkg] ?: VERIFIED_SIGNATURE_PINS[pkg]
-        if (pinned != null) {
-            return sigs.any { it in pinned }
-        }
-        return true
+        val pinned = VERIFIED_SIGNATURE_PINS[pkg] ?: return false
+        return sigs.all { it in pinned }
     }
 
     fun selectBestBrowser(browsers: List<BrowserDescriptor>): BrowserDescriptor? {
         val eligible = browsers.filter { matches(it) }
-        for (pkg in OPERA_PACKAGES + TRUSTED_FALLBACK_PACKAGES) {
+        for (pkg in PINNED_BROWSER_PRIORITY) {
             val match = eligible.firstOrNull { it.packageName == pkg && it.useCustomTab }
                 ?: eligible.firstOrNull { it.packageName == pkg }
             if (match != null) return match
@@ -32,15 +27,8 @@ class NonChromeBrowserMatcher(
     }
 
     fun browserDisplayName(packageName: String): String = when (packageName) {
-        "com.opera.browser" -> "Opera"
-        "com.opera.touch" -> "Opera Touch"
-        "com.opera.gx" -> "Opera GX"
-        "com.opera.mini.native" -> "Opera Mini"
-        "org.mozilla.firefox" -> "Firefox"
-        "com.brave.browser" -> "Brave"
-        "com.microsoft.emmx" -> "Microsoft Edge"
-        "com.sec.android.app.sbrowser" -> "Samsung Internet"
-        "com.vivaldi.browser" -> "Vivaldi"
+        Browsers.Firefox.PACKAGE_NAME -> "Firefox"
+        Browsers.SBrowser.PACKAGE_NAME -> "Samsung Internet"
         else -> packageName
     }
 
@@ -52,26 +40,16 @@ class NonChromeBrowserMatcher(
             "com.chrome.canary"
         )
 
-        val OPERA_PACKAGES = listOf(
-            "com.opera.browser",
-            "com.opera.touch",
-            "com.opera.gx",
-            "com.opera.mini.native"
+        val PINNED_BROWSER_PRIORITY = listOf(
+            Browsers.Firefox.PACKAGE_NAME,
+            Browsers.SBrowser.PACKAGE_NAME
         )
-
-        val TRUSTED_FALLBACK_PACKAGES = listOf(
-            "org.mozilla.firefox",
-            "com.brave.browser",
-            "com.microsoft.emmx",
-            "com.sec.android.app.sbrowser",
-            "com.vivaldi.browser"
-        )
-
-        val TRUSTED_PACKAGES: Set<String> = (OPERA_PACKAGES + TRUSTED_FALLBACK_PACKAGES).toSet()
 
         val VERIFIED_SIGNATURE_PINS: Map<String, Set<String>> = mapOf(
             Browsers.Firefox.PACKAGE_NAME to Browsers.Firefox.SIGNATURE_SET,
             Browsers.SBrowser.PACKAGE_NAME to Browsers.SBrowser.SIGNATURE_SET
         )
+
+        val TRUSTED_PACKAGES: Set<String> = VERIFIED_SIGNATURE_PINS.keys
     }
 }

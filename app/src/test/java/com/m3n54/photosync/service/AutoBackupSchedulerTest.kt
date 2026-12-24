@@ -78,16 +78,20 @@ class AutoBackupSchedulerTest {
     }
 
     @Test
-    fun enqueueImmediateReplacesStaleConstraintsWhenIdle() {
+    fun enqueueImmediateReplacesStaleConstraintsWhenIdleAndKeepsWhenActive() {
         val wm = WorkManager.getInstance(context)
-        BackupProgressBus.resetAll()
 
-        AutoBackupScheduler.enqueueImmediate(context, SyncSettings(wifiOnly = true))
+        AutoBackupScheduler.enqueueImmediate(context, SyncSettings(wifiOnly = true), isSyncActive = false)
         val first = wm.getWorkInfosForUniqueWork(AutoBackupScheduler.ONE_TIME_WORK_NAME).get()
         assertEquals(1, first.size)
         assertEquals(NetworkType.UNMETERED, first[0].constraints.requiredNetworkType)
 
-        AutoBackupScheduler.enqueueImmediate(context, SyncSettings(wifiOnly = false))
+        AutoBackupScheduler.enqueueImmediate(context, SyncSettings(wifiOnly = false), isSyncActive = true)
+        val keptWhileActive = wm.getWorkInfosForUniqueWork(AutoBackupScheduler.ONE_TIME_WORK_NAME).get()
+        assertEquals(1, keptWhileActive.size)
+        assertEquals(NetworkType.UNMETERED, keptWhileActive[0].constraints.requiredNetworkType)
+
+        AutoBackupScheduler.enqueueImmediate(context, SyncSettings(wifiOnly = false), isSyncActive = false)
         val replaced = wm.getWorkInfosForUniqueWork(AutoBackupScheduler.ONE_TIME_WORK_NAME).get()
         assertEquals(1, replaced.size)
         assertEquals(NetworkType.CONNECTED, replaced[0].constraints.requiredNetworkType)

@@ -304,14 +304,17 @@ class AppUpdateClientTest {
             versionTag = "v1.1.0",
             releaseName = "v1.1.0",
             changelog = "notes",
-            htmlUrl = "https://github.com/m3n54/photo-sync/releases/tag/v1.1.0",
             apkName = "app.apk",
             apkDownloadUrl = apkUrl,
             apkSizeBytes = fakeApk.size.toLong(),
             sha256DownloadUrl = shaUrl
         )
 
-        val downloaded = client.downloadApk(info, dest) { pct -> progressSteps.add(pct) }
+        val downloaded = client.downloadApk(
+            info = info,
+            destinationFile = dest,
+            verifyDownloadedApk = {}
+        ) { pct -> progressSteps.add(pct) }
         assertTrue(downloaded.exists())
         assertEquals(fakeApk.size.toLong(), downloaded.length())
         assertFalse(File(dest.parentFile, "${dest.name}.part").exists())
@@ -336,7 +339,6 @@ class AppUpdateClientTest {
             versionTag = "v1.1.0",
             releaseName = "v1.1.0",
             changelog = "",
-            htmlUrl = "",
             apkName = "app.apk",
             apkDownloadUrl = server.url("/download/app.apk").toString(),
             apkSizeBytes = fakeApk.size.toLong(),
@@ -344,7 +346,7 @@ class AppUpdateClientTest {
         )
         var thrown: Throwable? = null
         try {
-            client.downloadApk(info, dest)
+            client.downloadApk(info, dest, verifyDownloadedApk = {})
         } catch (err: Throwable) {
             thrown = err
         }
@@ -372,7 +374,6 @@ class AppUpdateClientTest {
             versionTag = "v1.1.0",
             releaseName = "v1.1.0",
             changelog = "",
-            htmlUrl = "",
             apkName = "app.apk",
             apkDownloadUrl = server.url("/download/app.apk").toString(),
             apkSizeBytes = fakeApk.size.toLong(),
@@ -411,7 +412,6 @@ class AppUpdateClientTest {
             versionTag = "v1.1.0",
             releaseName = "v1.1.0",
             changelog = "",
-            htmlUrl = "https://github.com/m3n54/photo-sync/releases/tag/v1.1.0",
             apkName = "app.apk",
             apkDownloadUrl = server.url("/download/app.apk").toString(),
             apkSizeBytes = badBytes.size.toLong(),
@@ -420,7 +420,7 @@ class AppUpdateClientTest {
 
         var threw = false
         try {
-            client.downloadApk(info, dest)
+            client.downloadApk(info, dest, verifyDownloadedApk = {})
         } catch (_: IOException) {
             threw = true
         }
@@ -441,7 +441,6 @@ class AppUpdateClientTest {
             versionTag = "v1.1.0",
             releaseName = "v1.1.0",
             changelog = "",
-            htmlUrl = "https://github.com/m3n54/photo-sync/releases/tag/v1.1.0",
             apkName = "app.apk",
             apkDownloadUrl = "https://evil.example.com/app.apk",
             apkSizeBytes = 100L,
@@ -450,7 +449,7 @@ class AppUpdateClientTest {
 
         var threw = false
         try {
-            client.downloadApk(info, dest)
+            client.downloadApk(info, dest, verifyDownloadedApk = {})
         } catch (_: IOException) {
             threw = true
         }
@@ -477,7 +476,6 @@ class AppUpdateClientTest {
             versionTag = "v1.1.0",
             releaseName = "v1.1.0",
             changelog = "",
-            htmlUrl = "https://github.com/m3n54/photo-sync/releases/tag/v1.1.0",
             apkName = "app.apk",
             apkDownloadUrl = server.url("/download/app.apk").toString(),
             apkSizeBytes = 100L,
@@ -486,7 +484,7 @@ class AppUpdateClientTest {
 
         var threw: Throwable? = null
         try {
-            client.downloadApk(info, dest)
+            client.downloadApk(info, dest, verifyDownloadedApk = {})
         } catch (err: Throwable) {
             threw = err
         }
@@ -538,7 +536,6 @@ class AppUpdateClientTest {
             versionTag = "v1.1.0",
             releaseName = "v1.1.0",
             changelog = "",
-            htmlUrl = "https://github.com/m3n54/photo-sync/releases/tag/v1.1.0",
             apkName = "app.apk",
             apkDownloadUrl = server.url("/download/app.apk").toString(),
             apkSizeBytes = -1L,
@@ -546,7 +543,7 @@ class AppUpdateClientTest {
         )
         var downloadThrew: Throwable? = null
         try {
-            client.downloadApk(info, dest)
+            client.downloadApk(info, dest, verifyDownloadedApk = {})
         } catch (err: Throwable) {
             downloadThrew = err
         }
@@ -578,7 +575,6 @@ class AppUpdateClientTest {
             versionTag = "v1.1.0",
             releaseName = "v1.1.0",
             changelog = "",
-            htmlUrl = "https://github.com/m3n54/photo-sync/releases/tag/v1.1.0",
             apkName = "app.apk",
             apkDownloadUrl = server.url("/download/app.apk").toString(),
             apkSizeBytes = chunk.size.toLong(),
@@ -588,7 +584,7 @@ class AppUpdateClientTest {
         var caught: Throwable? = null
         val job = launch(Dispatchers.IO) {
             try {
-                client.downloadApk(info, dest) {
+                client.downloadApk(info, dest, verifyDownloadedApk = {}) {
                     firstProgress.complete(Unit)
                 }
             } catch (e: CancellationException) {
@@ -711,7 +707,6 @@ class AppUpdateClientTest {
             versionTag = "v1.1.0",
             releaseName = "v1.1.0",
             changelog = "",
-            htmlUrl = "https://github.com/m3n54/photo-sync/releases/tag/v1.1.0",
             apkName = "app.apk",
             apkDownloadUrl = server.url("/download/app.apk").toString(),
             apkSizeBytes = 0L,
@@ -719,7 +714,7 @@ class AppUpdateClientTest {
         )
         var downloadThrew = false
         try {
-            client.downloadApk(info, dest)
+            client.downloadApk(info, dest, verifyDownloadedApk = {})
         } catch (_: UpdateException) {
             downloadThrew = true
         }
@@ -831,7 +826,6 @@ class AppUpdateClientTest {
             versionTag = "v1.1.0",
             releaseName = "v1.1.0",
             changelog = "",
-            htmlUrl = "",
             apkName = "app.apk",
             apkDownloadUrl = server.url("/download/app.apk").toString(),
             apkSizeBytes = fakeApk.size.toLong(),
@@ -839,7 +833,7 @@ class AppUpdateClientTest {
         )
         var cancelled = false
         try {
-            client.downloadApk(info, dest, isStillCurrent = { false })
+            client.downloadApk(info, dest, isStillCurrent = { false }, verifyDownloadedApk = {})
         } catch (_: CancellationException) {
             cancelled = true
         }

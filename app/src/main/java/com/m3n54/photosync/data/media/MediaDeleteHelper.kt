@@ -7,13 +7,8 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import androidx.annotation.RequiresApi
-import com.m3n54.photosync.data.local.SyncedItemEntity
-import com.m3n54.photosync.domain.DuplicateChecker
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlin.coroutines.coroutineContext
 
 data class RecoverableDeleteItem(
     val media: LocalMediaItem,
@@ -31,7 +26,6 @@ data class DeleteLegacyResult(
 object MediaDeleteHelper {
 
     const val DELETE_BATCH_LIMIT = 400
-    private const val VERIFY_CHUNK_SIZE = 250
 
     fun requiresSystemDeleteConfirmation(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
 
@@ -76,44 +70,4 @@ object MediaDeleteHelper {
         withContext(Dispatchers.IO) {
             runCatching { contentResolver.delete(uri, null, null) > 0 }.getOrDefault(false)
         }
-
-    suspend fun verifyItemsBeforeDelete(
-        items: List<LocalMediaItem>,
-        recordsById: Map<Long, SyncedItemEntity>,
-        liveLookup: suspend (Set<Long>) -> Map<Long, LocalMediaItem>,
-        contentResolver: ContentResolver,
-        maxVerified: Int = Int.MAX_VALUE
-    ): List<LocalMediaItem> = withContext(Dispatchers.IO) {
-        if (items.isEmpty() || maxVerified <= 0) return@withContext emptyList()
-        val verified = mutableListOf<LocalMediaItem>()
-
-        for (chunk in items.chunked(VERIFY_CHUNK_SIZE)) {
-            coroutineContext.ensureActive()
-            if (verified.size >= maxVerified) break
-            val liveById = liveLookup(chunk.map { it.mediaStoreId }.toSet())
-
-            for (candidate in chunk) {
-                coroutineContext.ensureActive()
-                if (verified.size >= maxVerified) break
-                val live = liveById[candidate.mediaStoreId] ?: continue
-                val record = recordsById[candidate.mediaStoreId] ?: continue
-                if (!DuplicateChecker.isEligibleForFreeUp(live, record)) continue
-
-                val expectedSha = record.contentSha256
-                if (expectedSha.isNullOrBlank()) continue
-                val actualSha = try {
-                    ContentHasher.sha256(contentResolver, live.contentUri) {
-                        coroutineContext.ensureActive()
-                    }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Exception) {
-                    null
-                }
-                if (actualSha != expectedSha) continue
-                verified.add(live)
-            }
-        }
-        verified
-    }
 }

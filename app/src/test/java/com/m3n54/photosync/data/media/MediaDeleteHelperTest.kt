@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedItemEntity
+import com.m3n54.photosync.domain.FreeUpVerifier
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -32,11 +33,11 @@ class MediaDeleteHelperTest {
             2L to SyncedItemEntity(2L, item2.fingerprint, "Camera", "image/jpeg", 3L, SyncStatus.SYNCED, "g2", "a1", null, 1L, "old-sha-mismatch")
         )
 
-        val verified = MediaDeleteHelper.verifyItemsBeforeDelete(
+        val verified = FreeUpVerifier.verifyItemsBeforeDelete(
             items = listOf(item1, item2),
-            recordsById = records,
+            recordsLookup = { ids -> records.filterKeys { it in ids } },
             liveLookup = { ids -> ids.associateWith { id -> if (id == 1L) item1 else item2 } },
-            contentResolver = context.contentResolver
+            hashContent = { uri, onChunk -> ContentHasher.sha256(context.contentResolver, uri, onChunk) }
         )
 
         assertEquals(listOf(1L), verified.map { it.mediaStoreId })
@@ -63,11 +64,11 @@ class MediaDeleteHelperTest {
             13L to SyncedItemEntity(13L, "old_fp", "Camera", "image/jpeg", 3L, SyncStatus.SYNCED, "g13", "a1", null, 1L, sha)
         )
 
-        val verified = MediaDeleteHelper.verifyItemsBeforeDelete(
+        val verified = FreeUpVerifier.verifyItemsBeforeDelete(
             items = listOf(missingLive, notSynced, blankRemote, fpMismatch),
-            recordsById = records,
+            recordsLookup = { ids -> records.filterKeys { it in ids } },
             liveLookup = { mapOf(11L to notSynced, 12L to blankRemote, 13L to fpMismatch) },
-            contentResolver = context.contentResolver
+            hashContent = { u, onChunk -> ContentHasher.sha256(context.contentResolver, u, onChunk) }
         )
 
         assertTrue(verified.isEmpty())
@@ -84,12 +85,42 @@ class MediaDeleteHelperTest {
             20L to SyncedItemEntity(20L, item.fingerprint, "Camera", "image/jpeg", 6L, SyncStatus.SYNCED, "g20", "a1", null, 1L, contentSha256 = null)
         )
 
-        val verified = MediaDeleteHelper.verifyItemsBeforeDelete(
+        val verified = FreeUpVerifier.verifyItemsBeforeDelete(
             items = listOf(item),
-            recordsById = records,
+            recordsLookup = { ids -> records.filterKeys { it in ids } },
             liveLookup = { mapOf(20L to item) },
-            contentResolver = context.contentResolver
+            hashContent = { u, onChunk -> ContentHasher.sha256(context.contentResolver, u, onChunk) }
         )
         assertTrue(verified.isEmpty())
+    }
+
+    @Test
+    fun verifyItemsBeforeDeleteQueriesRecordsPerChunkAndStopsAtMaxVerified() = runTest {
+        val dummyUri = Uri.parse("content://media/dummy")
+        val items = (1L..600L).map { id ->
+            LocalMediaItem(id, dummyUri, "img_$id.jpg", "Camera", "image/jpeg", 10L, 1000L, 100L, false)
+        }
+        val records = items.associate { item ->
+            item.mediaStoreId to SyncedItemEntity(
+                item.mediaStoreId, item.fingerprint, "Camera", "image/jpeg", 10L,
+                SyncStatus.SYNCED, "g${item.mediaStoreId}", "a1", null, 1L, "expected-sha"
+            )
+        }
+        val liveById = items.associateBy { it.mediaStoreId }
+        val queriedChunkSizes = mutableListOf<Int>()
+
+        val verified = FreeUpVerifier.verifyItemsBeforeDelete(
+            items = items,
+            recordsLookup = { ids ->
+                queriedChunkSizes.add(ids.size)
+                records.filterKeys { it in ids }
+            },
+            liveLookup = { ids -> liveById.filterKeys { it in ids } },
+            hashContent = { _, _ -> "expected-sha" },
+            maxVerified = 10
+        )
+
+        assertEquals(10, verified.size)
+        assertEquals(listOf(FreeUpVerifier.VERIFY_CHUNK_SIZE), queriedChunkSizes)
     }
 }

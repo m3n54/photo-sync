@@ -135,15 +135,17 @@ class BackupNotificationHelperTest {
         )
         assertEquals(0, stoppedNotification.actions?.size ?: 0)
 
-        assertTrue(BackupProgressBus.tryAcquire())
+        val progressBus = (context.applicationContext as BackupServiceHost).backupProgressBus()
+        progressBus.resetAll()
+        assertTrue(progressBus.tryAcquire())
         val job = kotlinx.coroutines.Job()
-        BackupProgressBus.registerStopTarget(job)
+        progressBus.registerStopTarget(job)
         val stopIntent = android.content.Intent(context, BackupStopReceiver::class.java)
             .setAction(BackupStopReceiver.ACTION_STOP_USER_BACKUP)
         BackupStopReceiver().onReceive(context, stopIntent)
-        assertTrue(BackupProgressBus.isStopRequested())
+        assertTrue(progressBus.isStopRequested())
         assertTrue(job.isCancelled)
-        BackupProgressBus.resetAll()
+        progressBus.resetAll()
     }
 
     @Test

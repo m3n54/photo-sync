@@ -46,16 +46,17 @@ import org.robolectric.fakes.RoboCursor
 class AutoBackupWorkerTest {
 
     private lateinit var app: Application
+    private lateinit var progressBus: BackupProgressBus
 
     @Before
     fun setup() {
         app = ApplicationProvider.getApplicationContext()
-        BackupProgressBus.resetAll()
+        progressBus = BackupProgressBus()
     }
 
     @After
     fun teardown() {
-        BackupProgressBus.resetAll()
+        progressBus.resetAll()
     }
 
     @Test
@@ -99,9 +100,9 @@ class AutoBackupWorkerTest {
                 accessToken: String, albumId: String?, items: List<BatchUploadItem>
             ) = emptyList<BatchCreateOutcome>()
         }
-        val coordinator = SyncRunCoordinator(app, authManager, db.syncItemDao(), db.folderAlbumDao(), dummyGateway)
+        val coordinator = SyncRunCoordinator(app, authManager, db.syncItemDao(), db.folderAlbumDao(), dummyGateway, progressBus)
 
-        assertTrue(BackupProgressBus.tryAcquire())
+        assertTrue(progressBus.tryAcquire())
         val worker = TestListenableWorkerBuilder<AutoBackupWorker>(app)
             .setRunAttemptCount(0)
             .setWorkerFactory(object : WorkerFactory() {
@@ -109,7 +110,7 @@ class AutoBackupWorkerTest {
                     appContext: android.content.Context,
                     workerClassName: String,
                     workerParameters: WorkerParameters
-                ) = AutoBackupWorker(appContext, workerParameters, authManager, db.syncItemDao(), prefs, cacheRepo, coordinator)
+                ) = AutoBackupWorker(appContext, workerParameters, authManager, db.syncItemDao(), prefs, cacheRepo, coordinator, progressBus)
             })
             .build()
 
@@ -123,7 +124,7 @@ class AutoBackupWorkerTest {
                     appContext: android.content.Context,
                     workerClassName: String,
                     workerParameters: WorkerParameters
-                ) = AutoBackupWorker(appContext, workerParameters, authManager, db.syncItemDao(), prefs, cacheRepo, coordinator)
+                ) = AutoBackupWorker(appContext, workerParameters, authManager, db.syncItemDao(), prefs, cacheRepo, coordinator, progressBus)
             })
             .build()
         assertEquals(ListenableWorker.Result.failure(), exhaustedWorker.doWork())
@@ -172,7 +173,7 @@ class AutoBackupWorkerTest {
                 accessToken: String, albumId: String?, items: List<BatchUploadItem>
             ) = items.map { BatchCreateOutcome(it.uploadToken, true, "remote-${it.fileName}", null) }
         }
-        val coordinator = SyncRunCoordinator(app, authManager, db.syncItemDao(), db.folderAlbumDao(), dummyGateway)
+        val coordinator = SyncRunCoordinator(app, authManager, db.syncItemDao(), db.folderAlbumDao(), dummyGateway, progressBus)
 
         val emptyWorker = TestListenableWorkerBuilder<AutoBackupWorker>(app)
             .setWorkerFactory(object : WorkerFactory() {
@@ -180,12 +181,12 @@ class AutoBackupWorkerTest {
                     appContext: android.content.Context,
                     workerClassName: String,
                     workerParameters: WorkerParameters
-                ) = AutoBackupWorker(appContext, workerParameters, authManager, db.syncItemDao(), prefs, cacheRepo, coordinator)
+                ) = AutoBackupWorker(appContext, workerParameters, authManager, db.syncItemDao(), prefs, cacheRepo, coordinator, progressBus)
             })
             .build()
 
         assertEquals(ListenableWorker.Result.success(), emptyWorker.doWork())
-        assertFalse(BackupProgressBus.isSyncActive())
+        assertFalse(progressBus.isSyncActive())
 
         val cursor = RoboCursor().apply {
             setColumnNames(
@@ -213,12 +214,12 @@ class AutoBackupWorkerTest {
                     appContext: android.content.Context,
                     workerClassName: String,
                     workerParameters: WorkerParameters
-                ) = AutoBackupWorker(appContext, workerParameters, authManager, db.syncItemDao(), prefs, cacheRepo, coordinator)
+                ) = AutoBackupWorker(appContext, workerParameters, authManager, db.syncItemDao(), prefs, cacheRepo, coordinator, progressBus)
             })
             .build()
 
         assertEquals(ListenableWorker.Result.success(), nonEmptyWorker.doWork())
-        assertFalse(BackupProgressBus.isSyncActive())
+        assertFalse(progressBus.isSyncActive())
         authManager.dispose()
     }
 

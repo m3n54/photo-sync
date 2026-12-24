@@ -12,13 +12,57 @@ data class SyncedBucketFingerprint(
     val fingerprint: String
 )
 
+data class GallerySyncRecord(
+    val mediaStoreId: Long,
+    val fingerprint: String,
+    val bucketName: String,
+    val status: SyncStatus,
+    val errorMessage: String?,
+    val hasVerifiedBackupProof: Boolean
+)
+
+fun SyncedItemEntity.toGallerySyncRecord(): GallerySyncRecord = GallerySyncRecord(
+    mediaStoreId = mediaStoreId,
+    fingerprint = fingerprint,
+    bucketName = bucketName,
+    status = status,
+    errorMessage = if (status == SyncStatus.FAILED) errorMessage else null,
+    hasVerifiedBackupProof = status == SyncStatus.SYNCED &&
+        !googleMediaItemId.isNullOrBlank() &&
+        !contentSha256.isNullOrBlank()
+)
+
 @Dao
 interface SyncItemDao {
     @Query("SELECT * FROM synced_items")
     fun observeAll(): Flow<List<SyncedItemEntity>>
 
+    @Query(
+        """
+        SELECT mediaStoreId, fingerprint, bucketName, status,
+               CASE WHEN status = 'FAILED' THEN errorMessage ELSE NULL END AS errorMessage,
+               (status = 'SYNCED'
+                AND googleMediaItemId IS NOT NULL AND TRIM(googleMediaItemId) != ''
+                AND contentSha256 IS NOT NULL AND TRIM(contentSha256) != '') AS hasVerifiedBackupProof
+        FROM synced_items
+        """
+    )
+    fun observeGalleryRecords(): Flow<List<GallerySyncRecord>>
+
     @Query("SELECT * FROM synced_items")
     suspend fun getAll(): List<SyncedItemEntity>
+
+    @Query(
+        """
+        SELECT mediaStoreId, fingerprint, bucketName, status,
+               CASE WHEN status = 'FAILED' THEN errorMessage ELSE NULL END AS errorMessage,
+               (status = 'SYNCED'
+                AND googleMediaItemId IS NOT NULL AND TRIM(googleMediaItemId) != ''
+                AND contentSha256 IS NOT NULL AND TRIM(contentSha256) != '') AS hasVerifiedBackupProof
+        FROM synced_items
+        """
+    )
+    suspend fun getGalleryRecords(): List<GallerySyncRecord>
 
     @Query("SELECT * FROM synced_items WHERE status = :status")
     suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity>

@@ -1,17 +1,19 @@
 package com.m3n54.photosync.domain
 
+import com.m3n54.photosync.data.local.GallerySyncRecord
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedBucketFingerprint
 import com.m3n54.photosync.data.local.SyncedItemEntity
+import com.m3n54.photosync.data.local.toGallerySyncRecord
 import com.m3n54.photosync.data.media.LocalMediaItem
 
 data class DuplicateIndex(
-    val recordsById: Map<Long, SyncedItemEntity>,
+    val recordsById: Map<Long, GallerySyncRecord>,
     val syncedBucketFingerprints: Set<Pair<String, String>>
 ) {
     companion object {
-        fun from(
-            records: List<SyncedItemEntity>,
+        fun fromRecords(
+            records: List<GallerySyncRecord>,
             extraSyncedBucketFingerprints: List<SyncedBucketFingerprint> = emptyList()
         ): DuplicateIndex {
             val byId = records.associateBy { it.mediaStoreId }
@@ -30,6 +32,14 @@ data class DuplicateIndex(
                 syncedBucketFingerprints = syncedBucketFps
             )
         }
+
+        fun from(
+            records: List<SyncedItemEntity>,
+            extraSyncedBucketFingerprints: List<SyncedBucketFingerprint> = emptyList()
+        ): DuplicateIndex = fromRecords(
+            records = records.map { it.toGallerySyncRecord() },
+            extraSyncedBucketFingerprints = extraSyncedBucketFingerprints
+        )
     }
 }
 
@@ -58,15 +68,19 @@ object DuplicateChecker {
         return (bucketName to fingerprint) in index.syncedBucketFingerprints
     }
 
-    fun isEligibleForFreeUp(
+    fun isEligibleForFreeUpRecord(
         item: LocalMediaItem,
-        record: SyncedItemEntity?
+        record: GallerySyncRecord?
     ): Boolean {
         if (record == null) return false
         return record.mediaStoreId == item.mediaStoreId &&
             record.status == SyncStatus.SYNCED &&
             record.fingerprint == item.fingerprint &&
-            !record.googleMediaItemId.isNullOrBlank() &&
-            !record.contentSha256.isNullOrBlank()
+            record.hasVerifiedBackupProof
     }
+
+    fun isEligibleForFreeUp(
+        item: LocalMediaItem,
+        record: SyncedItemEntity?
+    ): Boolean = isEligibleForFreeUpRecord(item, record?.toGallerySyncRecord())
 }

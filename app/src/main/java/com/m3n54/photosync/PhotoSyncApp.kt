@@ -11,16 +11,22 @@ import com.m3n54.photosync.di.AppContainer
 import com.m3n54.photosync.service.AutoBackupScheduler
 import com.m3n54.photosync.service.BackupNotificationHelper
 import com.m3n54.photosync.service.BackupProgressBus
+import com.m3n54.photosync.service.BackupServiceHost
+import com.m3n54.photosync.service.BackupServiceRunner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
-class PhotoSyncApp : Application(), ImageLoaderFactory, Configuration.Provider {
+class PhotoSyncApp : Application(), ImageLoaderFactory, Configuration.Provider, BackupServiceHost {
 
     val container: AppContainer by lazy { AppContainer(this) }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun backupProgressBus(): BackupProgressBus = container.progressBus
+
+    override fun backupServiceRunner(): BackupServiceRunner = container.backupServiceRunner
 
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()
@@ -32,6 +38,9 @@ class PhotoSyncApp : Application(), ImageLoaderFactory, Configuration.Provider {
         BackupNotificationHelper.createChannel(this)
         appScope.launch {
             runCatching {
+                container.authManager.refreshSession()
+            }
+            runCatching {
                 container.accountDataCleaner.ensureStartupClean()
             }
             runCatching {
@@ -41,7 +50,7 @@ class PhotoSyncApp : Application(), ImageLoaderFactory, Configuration.Provider {
                 )
             }
             runCatching {
-                if (!BackupProgressBus.isSyncActive()) {
+                if (!container.progressBus.isSyncActive()) {
                     container.syncRunCoordinator.recoverStaleUploadingRows()
                 }
             }

@@ -47,13 +47,17 @@ object AutoBackupScheduler {
         )
     }
 
-    fun enqueueImmediate(context: Context, settings: SyncSettings) {
+    fun enqueueImmediate(
+        context: Context,
+        settings: SyncSettings,
+        isSyncActive: Boolean = false
+    ) {
         val request = OneTimeWorkRequestBuilder<AutoBackupWorker>()
             .setConstraints(buildConstraints(settings))
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES)
             .build()
 
-        val policy = if (BackupProgressBus.isSyncActive()) {
+        val policy = if (isSyncActive) {
             ExistingWorkPolicy.KEEP
         } else {
             ExistingWorkPolicy.REPLACE

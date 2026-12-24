@@ -129,7 +129,7 @@ fun SettingsScreen(
                         ) {
                             Text(
                                 if (uiState.isSignedIn) stringResource(R.string.settings_btn_switch_account)
-                                else stringResource(R.string.settings_btn_login_browser, uiState.resolvedBrowserName ?: "Opera")
+                                else stringResource(R.string.settings_btn_login_browser, uiState.resolvedBrowserName ?: "Browser")
                             )
                         }
                         if (uiState.isSignedIn) {

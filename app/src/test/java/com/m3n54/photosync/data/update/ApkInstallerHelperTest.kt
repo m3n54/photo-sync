@@ -191,6 +191,20 @@ class ApkInstallerHelperTest {
         assertFalse(oldPart.exists())
     }
 
+    @Test
+    fun signingInfoFlagsIncludesGetSignaturesOnApi28PlusForAospArchiveBug() {
+        @Suppress("DEPRECATION")
+        val legacyOnly = ApkInstallerHelper.signingInfoFlags(android.os.Build.VERSION_CODES.O)
+        @Suppress("DEPRECATION")
+        assertEquals(PackageManager.GET_SIGNATURES, legacyOnly)
+
+        @Suppress("DEPRECATION")
+        val expectedApi28Plus = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+        assertEquals(expectedApi28Plus, ApkInstallerHelper.signingInfoFlags(android.os.Build.VERSION_CODES.P))
+        assertEquals(expectedApi28Plus, ApkInstallerHelper.signingInfoFlags(android.os.Build.VERSION_CODES.TIRAMISU))
+        assertEquals(expectedApi28Plus, ApkInstallerHelper.signingInfoFlags(34))
+    }
+
     @Test(expected = SecurityException::class)
     fun createInstallIntentRejectsFileOutsideUpdatesDir() {
         val context = ApplicationProvider.getApplicationContext<Context>()

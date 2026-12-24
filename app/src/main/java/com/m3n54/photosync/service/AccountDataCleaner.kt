@@ -7,65 +7,87 @@ import com.m3n54.photosync.data.local.FolderAlbumDao
 import com.m3n54.photosync.data.local.SyncDatabase
 import com.m3n54.photosync.data.local.SyncItemDao
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
-class AccountDataCleaner(
+class AccountDataCleaner internal constructor(
     private val appContext: Context,
     private val authStore: AuthStore,
     private val syncItemDao: SyncItemDao,
     private val folderAlbumDao: FolderAlbumDao,
     private val progressBus: BackupProgressBus,
-    private val runInTransaction: suspend (suspend () -> Unit) -> Unit = { block -> block() }
+    private val runInTransaction: suspend (suspend () -> Unit) -> Unit,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     constructor(
         appContext: Context,
         authStore: AuthStore,
         database: SyncDatabase,
-        progressBus: BackupProgressBus
+        progressBus: BackupProgressBus,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
     ) : this(
         appContext = appContext,
         authStore = authStore,
         syncItemDao = database.syncItemDao(),
         folderAlbumDao = database.folderAlbumDao(),
         progressBus = progressBus,
-        runInTransaction = { block -> database.withTransaction { block() } }
+        runInTransaction = { block -> database.withTransaction { block() } },
+        ioDispatcher = ioDispatcher
     )
 
     private val startupMutex = Mutex()
     private val startupReadyDeferred = CompletableDeferred<Unit>()
 
-    suspend fun awaitStartupClean() {
+    suspend fun awaitStartupClean() = withContext(ioDispatcher) {
+        if (startupReadyDeferred.isCompleted && !authStore.hasPendingAccountDbWipe()) return@withContext
         ensureStartupClean()
         startupReadyDeferred.await()
     }
 
-    suspend fun ensureStartupClean() {
-        if (startupReadyDeferred.isCompleted) return
+    suspend fun ensureStartupClean() = withContext(ioDispatcher) {
         startupMutex.withLock {
-            if (startupReadyDeferred.isCompleted) return
-            try {
-                if (authStore.hasPendingAccountDbWipe()) {
+            // Probe EncryptedAuthStore before checking flags so Keystore corruption marks pending_account_db_wipe.
+            runCatching { authStore.loadAccountSub() }
+            if (authStore.hasPendingAccountDbWipe()) {
+                withContext(NonCancellable) {
                     val gen = progressBus.tryAcquireGeneration()
                     if (gen != null) {
                         try {
                             clearTablesAtomically()
+                            BackupNotificationHelper.cancelNotification(appContext)
                             authStore.clearPendingAccountDbWipe()
                         } finally {
                             progressBus.releaseIfGeneration(gen)
                         }
                     } else {
-                        // A sync is already active; stop and wipe cleanly.
-                        wipeAccountData(stopActiveSync = true)
+                        val isIdle = wipeAccountData(stopActiveSync = true)
+                        if (!isIdle) {
+                            throw IllegalStateException("Active sync did not stop before DB wipe.")
+                        }
                     }
                 }
-            } finally {
+            }
+            if (!startupReadyDeferred.isCompleted) {
                 startupReadyDeferred.complete(Unit)
             }
         }
     }
 
-    suspend fun wipeAccountData(stopActiveSync: Boolean = true): Boolean {
+    suspend fun resetSyncHistoryIfIdle(): Boolean = withContext(ioDispatcher) {
+        val gen = progressBus.tryAcquireGeneration() ?: return@withContext false
+        try {
+            clearTablesAtomically()
+            true
+        } finally {
+            progressBus.releaseIfGeneration(gen)
+        }
+    }
+
+    suspend fun wipeAccountData(stopActiveSync: Boolean = true): Boolean = withContext(ioDispatcher) {
         val isIdle = if (stopActiveSync) {
             val wasActive = progressBus.isSyncActive()
             progressBus.requestStop()
@@ -85,7 +107,7 @@ class AccountDataCleaner(
             authStore.clearPendingAccountDbWipe()
             progressBus.resetAll()
         }
-        return isIdle
+        isIdle
     }
 
     private suspend fun clearTablesAtomically() {

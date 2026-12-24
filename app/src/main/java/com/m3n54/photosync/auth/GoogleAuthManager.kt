@@ -73,7 +73,10 @@ class GoogleAuthManager(
     private val revokeEndpoint: String = "https://oauth2.googleapis.com/revoke",
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val tokenEndpointPolicy: TokenEndpointPolicy = GoogleTokenEndpointPolicy,
-    private val nowSecondsProvider: () -> Long = { System.currentTimeMillis() / 1000L }
+    private val nowSecondsProvider: () -> Long = { System.currentTimeMillis() / 1000L },
+    private val browsersProvider: () -> List<BrowserDescriptor> = {
+        BrowserSelector.getAllBrowsers(context.applicationContext)
+    }
 ) : AuthTokenProvider {
 
     private val appContext = context.applicationContext
@@ -132,7 +135,7 @@ class GoogleAuthManager(
     fun resolveRedirectUri(): Uri = Uri.parse("${BuildConfig.OAUTH_REDIRECT_SCHEME}:/oauth2redirect")
 
     fun resolvePreferredBrowser(): BrowserDescriptor? {
-        val browsers = BrowserSelector.getAllBrowsers(appContext)
+        val browsers = browsersProvider()
         return matcher.selectBestBrowser(browsers)
     }
 
@@ -156,7 +159,7 @@ class GoogleAuthManager(
         }
         val selectedBrowser = resolvePreferredBrowser()
             ?: throw IllegalStateException(
-                "Tidak ditemukan browser non-Chrome tepercaya (install Opera terlebih dahulu)."
+                "Tidak ditemukan browser non-Chrome terverifikasi (install Firefox atau Samsung Internet terlebih dahulu)."
             )
 
         val request = AuthorizationRequest.Builder(
@@ -171,14 +174,22 @@ class GoogleAuthManager(
 
         return synchronized(serviceLock) {
             val pinnedService = buildPinnedAuthServiceLocked(selectedBrowser)
-            val customTabsIntent = pinnedService.createCustomTabsIntentBuilder(request.toUri()).build()
-            pinnedService.getAuthorizationRequestIntent(request, customTabsIntent)
+            try {
+                val customTabsIntent = pinnedService.createCustomTabsIntentBuilder(request.toUri()).build()
+                pinnedService.getAuthorizationRequestIntent(request, customTabsIntent)
+            } catch (t: Throwable) {
+                pinnedService.dispose()
+                if (activeAuthService === pinnedService) {
+                    activeAuthService = null
+                }
+                throw t
+            }
         }
     }
 
     suspend fun handleAuthResponse(
         intent: Intent,
-        onBeforePublishAccountSwitch: (suspend () -> Unit)? = null
+        onBeforePublishAccountSwitch: (suspend () -> Boolean)? = null
     ): Result<AuthHandleOutcome> {
         return try {
             val resp = AuthorizationResponse.fromIntent(intent)
@@ -215,7 +226,12 @@ class GoogleAuthManager(
                         authEpoch.incrementAndGet()
                         authStore.markPendingAccountDbWipe()
                     }
-                    onBeforePublishAccountSwitch?.invoke()
+                    val cleanedCleanly = onBeforePublishAccountSwitch?.invoke() ?: true
+                    if (!cleanedCleanly) {
+                        throw IllegalStateException(
+                            "Backup akun sebelumnya belum berhenti. Coba ganti akun lagi beberapa saat."
+                        )
+                    }
                 }
                 synchronized(stateLock) {
                     if (!accountChanged) {
@@ -485,8 +501,8 @@ class GoogleAuthManager(
             throw IllegalStateException("Payload ID token tidak dapat dibaca.", it)
         }
 
-        val issuer = obj.optString("iss").trim()
-        if (issuer !in ALLOWED_ISSUERS) {
+        val issuer = obj.optNonBlankString("iss")
+        if (issuer == null || issuer !in ALLOWED_ISSUERS) {
             throw IllegalStateException("Issuer ID token tidak valid.")
         }
 
@@ -494,8 +510,10 @@ class GoogleAuthManager(
         val audienceValid = when (audRaw) {
             is String -> audRaw == expectedClientId
             is JSONArray -> {
-                val audiences = (0 until audRaw.length()).mapNotNull { audRaw.optString(it).takeIf { s -> s.isNotBlank() } }
-                val azp = obj.optString("azp").takeIf { it.isNotBlank() }
+                val audiences = (0 until audRaw.length()).mapNotNull {
+                    (audRaw.opt(it) as? String)?.trim()?.takeIf { s -> s.isNotEmpty() }
+                }
+                val azp = obj.optNonBlankString("azp")
                 expectedClientId in audiences && (audiences.size == 1 || azp == expectedClientId)
             }
             else -> false
@@ -511,19 +529,20 @@ class GoogleAuthManager(
         }
 
         if (!expectedNonce.isNullOrBlank()) {
-            val actualNonce = obj.optString("nonce").takeIf { it.isNotBlank() }
+            val actualNonce = obj.optNonBlankString("nonce")
             if (actualNonce != expectedNonce) {
                 throw IllegalStateException("Nonce ID token tidak cocok.")
             }
         }
 
-        val sub = obj.optString("sub").trim()
-        if (sub.isBlank()) {
-            throw IllegalStateException("Subject (sub) ID token kosong.")
-        }
-        val email = obj.optString("email").trim().takeIf { it.isNotBlank() }
+        val sub = obj.optNonBlankString("sub")
+            ?: throw IllegalStateException("Subject (sub) ID token kosong.")
+        val email = obj.optNonBlankString("email")
         return IdClaims(sub = sub, email = email)
     }
+
+    private fun JSONObject.optNonBlankString(key: String): String? =
+        (opt(key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
 
     companion object {
         private const val REVOKE_TIMEOUT_SECONDS = 5L

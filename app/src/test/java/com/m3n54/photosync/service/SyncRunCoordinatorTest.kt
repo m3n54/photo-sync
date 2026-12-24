@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.m3n54.photosync.data.local.FolderAlbumDao
 import com.m3n54.photosync.data.local.FolderAlbumEntity
+import com.m3n54.photosync.data.local.GallerySyncRecord
 import com.m3n54.photosync.data.local.SyncItemDao
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.local.SyncedBucketFingerprint
@@ -19,10 +20,10 @@ import com.m3n54.photosync.domain.UploadResult
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -30,23 +31,23 @@ import org.robolectric.RobolectricTestRunner
 @RunWith(RobolectricTestRunner::class)
 class SyncRunCoordinatorTest {
 
-    @After
-    fun cleanup() {
-        BackupProgressBus.resetAll()
+    private lateinit var progressBus: BackupProgressBus
+
+    @Before
+    fun setup() {
+        progressBus = BackupProgressBus()
     }
 
-    private class ThrowingResetSyncItemDao(
-        private val onUpsertAll: (() -> Unit)? = null
-    ) : SyncItemDao {
+    private open class StubSyncItemDao : SyncItemDao {
         override fun observeAll(): Flow<List<SyncedItemEntity>> = flowOf(emptyList())
+        override fun observeGalleryRecords(): Flow<List<GallerySyncRecord>> = flowOf(emptyList())
         override suspend fun getAll(): List<SyncedItemEntity> = emptyList()
+        override suspend fun getGalleryRecords(): List<GallerySyncRecord> = emptyList()
         override suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity> = emptyList()
         override suspend fun getSyncedBucketFingerprints(): List<SyncedBucketFingerprint> = emptyList()
         override suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity> = emptyList()
         override suspend fun upsert(item: SyncedItemEntity) = Unit
-        override suspend fun upsertAll(items: List<SyncedItemEntity>) {
-            onUpsertAll?.invoke()
-        }
+        override suspend fun upsertAll(items: List<SyncedItemEntity>) = Unit
         override suspend fun updateStatusForIdsChunk(
             ids: List<Long>,
             status: SyncStatus,
@@ -60,10 +61,23 @@ class SyncRunCoordinatorTest {
             fromStatus: SyncStatus,
             toStatus: SyncStatus,
             updatedAt: Long
+        ) = Unit
+        override suspend fun clearAll() = Unit
+    }
+
+    private class ThrowingResetSyncItemDao(
+        private val onUpsertAll: (() -> Unit)? = null
+    ) : StubSyncItemDao() {
+        override suspend fun upsertAll(items: List<SyncedItemEntity>) {
+            onUpsertAll?.invoke()
+        }
+        override suspend fun resetStaleStatus(
+            fromStatus: SyncStatus,
+            toStatus: SyncStatus,
+            updatedAt: Long
         ) {
             throw RuntimeException("sqlite reset failed")
         }
-        override suspend fun clearAll() = Unit
     }
 
     private val emptyFolderAlbumDao = object : FolderAlbumDao {
@@ -101,8 +115,8 @@ class SyncRunCoordinatorTest {
 
     @Test
     fun releaseAlwaysRunsWhenResetStaleStatusThrowsInFinally() = runTest {
-        assertTrue(BackupProgressBus.tryAcquire())
-        BackupProgressBus.update(
+        assertTrue(progressBus.tryAcquire())
+        progressBus.update(
             SyncProgress(isRunning = true, currentIndex = 1, totalCount = 2, currentFileName = "a.jpg")
         )
 
@@ -111,19 +125,20 @@ class SyncRunCoordinatorTest {
             tokenProvider = passThroughTokens,
             syncItemDao = ThrowingResetSyncItemDao(),
             folderAlbumDao = emptyFolderAlbumDao,
-            apiClient = noopGateway
+            apiClient = noopGateway,
+            progressBus = progressBus
         )
 
         coordinator.runWithExistingLock(emptyList())
 
-        assertFalse(BackupProgressBus.isSyncActive())
-        assertFalse(BackupProgressBus.progress.value.isRunning)
+        assertFalse(progressBus.isSyncActive())
+        assertFalse(progressBus.progress.value.isRunning)
     }
 
     @Test
     fun resetStaleStatusFailureDoesNotMaskOriginalExceptionAndStillReleasesLock() = runTest {
-        assertTrue(BackupProgressBus.tryAcquire())
-        BackupProgressBus.update(
+        assertTrue(progressBus.tryAcquire())
+        progressBus.update(
             SyncProgress(isRunning = true, currentIndex = 1, totalCount = 1, currentFileName = "b.jpg")
         )
 
@@ -134,7 +149,8 @@ class SyncRunCoordinatorTest {
                 onUpsertAll = { throw IllegalStateException("original sync failure") }
             ),
             folderAlbumDao = emptyFolderAlbumDao,
-            apiClient = noopGateway
+            apiClient = noopGateway,
+            progressBus = progressBus
         )
 
         val item = LocalMediaItem(
@@ -155,33 +171,17 @@ class SyncRunCoordinatorTest {
 
         assertTrue(thrown is IllegalStateException)
         assertEquals("original sync failure", thrown?.message)
-        assertFalse(BackupProgressBus.isSyncActive())
-        assertFalse(BackupProgressBus.progress.value.isRunning)
+        assertFalse(progressBus.isSyncActive())
+        assertFalse(progressBus.progress.value.isRunning)
     }
 
     @Test
     fun epochChangeMidRunSkipsProgressUpdatesStaleRecoveryAndPreservesNewerBusGeneration() = runTest {
-        assertTrue(BackupProgressBus.tryAcquire())
+        assertTrue(progressBus.tryAcquire())
         var epoch = 1L
         var resetStaleCalled = false
 
-        val trackingDao = object : SyncItemDao {
-            override fun observeAll(): Flow<List<SyncedItemEntity>> = flowOf(emptyList())
-            override suspend fun getAll(): List<SyncedItemEntity> = emptyList()
-            override suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity> = emptyList()
-            override suspend fun getSyncedBucketFingerprints(): List<SyncedBucketFingerprint> = emptyList()
-            override suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity> = emptyList()
-            override suspend fun upsert(item: SyncedItemEntity) = Unit
-            override suspend fun upsertAll(items: List<SyncedItemEntity>) = Unit
-            override suspend fun updateStatusForIdsChunk(
-                ids: List<Long>,
-                status: SyncStatus,
-                updatedAt: Long
-            ) = Unit
-            override suspend fun markSyncedAsLocalDeletedChunk(
-                ids: List<Long>,
-                updatedAt: Long
-            ) = Unit
+        val trackingDao = object : StubSyncItemDao() {
             override suspend fun resetStaleStatus(
                 fromStatus: SyncStatus,
                 toStatus: SyncStatus,
@@ -189,7 +189,6 @@ class SyncRunCoordinatorTest {
             ) {
                 resetStaleCalled = true
             }
-            override suspend fun clearAll() = Unit
         }
 
         val tokens = object : AuthTokenProvider {
@@ -206,11 +205,9 @@ class SyncRunCoordinatorTest {
                 sizeBytes: Long,
                 onProgress: (Long, Long) -> Unit
             ): UploadResult {
-                // Simulate sign-out bumping epoch and resetting bus while upload was in flight,
-                // followed by a new run acquiring the bus.
                 epoch = 2L
-                BackupProgressBus.resetAll()
-                assertTrue(BackupProgressBus.tryAcquire())
+                progressBus.resetAll()
+                assertTrue(progressBus.tryAcquire())
                 return UploadResult("tok", "sha")
             }
 
@@ -229,7 +226,8 @@ class SyncRunCoordinatorTest {
             tokenProvider = tokens,
             syncItemDao = trackingDao,
             folderAlbumDao = emptyFolderAlbumDao,
-            apiClient = gateway
+            apiClient = gateway,
+            progressBus = progressBus
         )
 
         val item = LocalMediaItem(
@@ -249,40 +247,19 @@ class SyncRunCoordinatorTest {
 
         assertFalse(resetStaleCalled)
         assertFalse(observedUpdates.any { !it.isRunning })
-        assertTrue(BackupProgressBus.isSyncActive())
-        assertEquals(SyncProgress(), BackupProgressBus.progress.value)
+        assertTrue(progressBus.isSyncActive())
+        assertEquals(SyncProgress(), progressBus.progress.value)
     }
 
     @Test
     fun requestStopCancelsRunCleanlySetsStoppedByUserAndRevertsInFlightItems() = runTest {
-        assertTrue(BackupProgressBus.tryAcquire())
+        assertTrue(progressBus.tryAcquire())
         val upsertedStatuses = mutableListOf<Pair<Long, SyncStatus>>()
 
-        val trackingDao = object : SyncItemDao {
-            override fun observeAll(): Flow<List<SyncedItemEntity>> = flowOf(emptyList())
-            override suspend fun getAll(): List<SyncedItemEntity> = emptyList()
-            override suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity> = emptyList()
-            override suspend fun getSyncedBucketFingerprints(): List<SyncedBucketFingerprint> = emptyList()
-            override suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity> = emptyList()
-            override suspend fun upsert(item: SyncedItemEntity) = Unit
+        val trackingDao = object : StubSyncItemDao() {
             override suspend fun upsertAll(items: List<SyncedItemEntity>) {
                 items.forEach { upsertedStatuses.add(it.mediaStoreId to it.status) }
             }
-            override suspend fun updateStatusForIdsChunk(
-                ids: List<Long>,
-                status: SyncStatus,
-                updatedAt: Long
-            ) = Unit
-            override suspend fun markSyncedAsLocalDeletedChunk(
-                ids: List<Long>,
-                updatedAt: Long
-            ) = Unit
-            override suspend fun resetStaleStatus(
-                fromStatus: SyncStatus,
-                toStatus: SyncStatus,
-                updatedAt: Long
-            ) = Unit
-            override suspend fun clearAll() = Unit
         }
 
         val gateway = object : PhotosRemoteGateway {
@@ -294,7 +271,7 @@ class SyncRunCoordinatorTest {
                 sizeBytes: Long,
                 onProgress: (Long, Long) -> Unit
             ): UploadResult {
-                BackupProgressBus.requestStop()
+                progressBus.requestStop()
                 kotlinx.coroutines.yield()
                 return UploadResult("tok", "sha")
             }
@@ -314,7 +291,8 @@ class SyncRunCoordinatorTest {
             tokenProvider = passThroughTokens,
             syncItemDao = trackingDao,
             folderAlbumDao = emptyFolderAlbumDao,
-            apiClient = gateway
+            apiClient = gateway,
+            progressBus = progressBus
         )
 
         val item = LocalMediaItem(
@@ -335,41 +313,20 @@ class SyncRunCoordinatorTest {
         assertFalse(result.isRunning)
         assertEquals(0, result.completedCount)
         assertTrue(upsertedStatuses.any { it.first == 9L && it.second == SyncStatus.PENDING })
-        assertFalse(BackupProgressBus.isSyncActive())
-        assertTrue(BackupProgressBus.progress.value.stoppedByUser)
+        assertFalse(progressBus.isSyncActive())
+        assertTrue(progressBus.progress.value.stoppedByUser)
     }
 
     @Test
     fun requestStopCommitsAlreadyUploadedItemsInActiveChunkBeforeStopping() = runTest {
-        assertTrue(BackupProgressBus.tryAcquire())
+        assertTrue(progressBus.tryAcquire())
         val latestStatusById = linkedMapOf<Long, SyncStatus>()
         val batchCreateTokens = mutableListOf<String>()
 
-        val trackingDao = object : SyncItemDao {
-            override fun observeAll(): Flow<List<SyncedItemEntity>> = flowOf(emptyList())
-            override suspend fun getAll(): List<SyncedItemEntity> = emptyList()
-            override suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity> = emptyList()
-            override suspend fun getSyncedBucketFingerprints(): List<SyncedBucketFingerprint> = emptyList()
-            override suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity> = emptyList()
-            override suspend fun upsert(item: SyncedItemEntity) = Unit
+        val trackingDao = object : StubSyncItemDao() {
             override suspend fun upsertAll(items: List<SyncedItemEntity>) {
                 items.forEach { latestStatusById[it.mediaStoreId] = it.status }
             }
-            override suspend fun updateStatusForIdsChunk(
-                ids: List<Long>,
-                status: SyncStatus,
-                updatedAt: Long
-            ) = Unit
-            override suspend fun markSyncedAsLocalDeletedChunk(
-                ids: List<Long>,
-                updatedAt: Long
-            ) = Unit
-            override suspend fun resetStaleStatus(
-                fromStatus: SyncStatus,
-                toStatus: SyncStatus,
-                updatedAt: Long
-            ) = Unit
-            override suspend fun clearAll() = Unit
         }
 
         val gateway = object : PhotosRemoteGateway {
@@ -382,7 +339,7 @@ class SyncRunCoordinatorTest {
                 onProgress: (Long, Long) -> Unit
             ): UploadResult {
                 if (fileName == "second.jpg") {
-                    BackupProgressBus.requestStop()
+                    progressBus.requestStop()
                     kotlinx.coroutines.yield()
                 }
                 return UploadResult("tok-$fileName", "sha-$fileName")
@@ -406,7 +363,8 @@ class SyncRunCoordinatorTest {
             tokenProvider = passThroughTokens,
             syncItemDao = trackingDao,
             folderAlbumDao = emptyFolderAlbumDao,
-            apiClient = gateway
+            apiClient = gateway,
+            progressBus = progressBus
         )
 
         val item1 = LocalMediaItem(
@@ -434,6 +392,6 @@ class SyncRunCoordinatorTest {
         assertEquals(1, result.completedCount)
         assertEquals(SyncStatus.SYNCED, latestStatusById[10L])
         assertEquals(SyncStatus.PENDING, latestStatusById[11L])
-        assertFalse(BackupProgressBus.isSyncActive())
+        assertFalse(progressBus.isSyncActive())
     }
 }

@@ -5,6 +5,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -20,22 +22,62 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+
+class FakeBackupHostApplication : Application(), BackupServiceHost {
+    var progressBus: BackupProgressBus = BackupProgressBus()
+    var runner: BackupServiceRunner = object : BackupServiceRunner {
+        override val dispatcher: CoroutineDispatcher = Dispatchers.IO
+        override suspend fun execute(
+            targetIds: Set<Long>,
+            acquiredGeneration: Long,
+            onBeforeCoordinator: () -> Unit,
+            onRunningProgress: () -> Unit
+        ): Boolean = false
+    }
+
+    override fun backupProgressBus(): BackupProgressBus = progressBus
+    override fun backupServiceRunner(): BackupServiceRunner = runner
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
+@Config(application = FakeBackupHostApplication::class)
 class BackupForegroundServiceTest {
 
-    private lateinit var app: Application
+    private lateinit var app: FakeBackupHostApplication
+    private lateinit var progressBus: BackupProgressBus
 
     @Before
     fun setup() {
         app = ApplicationProvider.getApplicationContext()
-        BackupProgressBus.resetAll()
+        progressBus = BackupProgressBus()
+        app.progressBus = progressBus
+        BackupForegroundService.clearPendingRequests()
     }
 
     @After
     fun teardown() {
-        BackupProgressBus.resetAll()
+        BackupForegroundService.clearPendingRequests()
+        progressBus.resetAll()
+    }
+
+    private fun startIntentFor(ids: Set<Long>): Intent =
+        BackupForegroundService.enqueueRequestForIntent(app, ids).second
+
+    private fun installRunner(
+        dispatcher: CoroutineDispatcher,
+        block: suspend (targetIds: Set<Long>, onBeforeCoordinator: () -> Unit) -> Boolean
+    ) {
+        app.runner = object : BackupServiceRunner {
+            override val dispatcher: CoroutineDispatcher = dispatcher
+            override suspend fun execute(
+                targetIds: Set<Long>,
+                acquiredGeneration: Long,
+                onBeforeCoordinator: () -> Unit,
+                onRunningProgress: () -> Unit
+            ): Boolean = block(targetIds, onBeforeCoordinator)
+        }
     }
 
     @Test
@@ -45,42 +87,37 @@ class BackupForegroundServiceTest {
         val allowFinish = CompletableDeferred<Unit>()
         var executionCount = 0
 
-        service.dispatcher = StandardTestDispatcher(testScheduler)
-        service.syncExecutor = { _, onBeforeCoordinator ->
+        installRunner(StandardTestDispatcher(testScheduler)) { _, onBeforeCoordinator ->
             executionCount++
             onBeforeCoordinator()
             try {
                 allowFinish.await()
             } finally {
                 withContext(NonCancellable) {
-                    BackupProgressBus.release()
+                    progressBus.release()
                 }
             }
             true
         }
 
-        val firstIntent = Intent(app, BackupForegroundService::class.java)
-            .putExtra("extra_media_ids", longArrayOf(101L))
-        service.onStartCommand(firstIntent, 0, 1)
+        service.onStartCommand(startIntentFor(setOf(101L)), 0, 1)
         testScheduler.runCurrent()
 
         assertEquals(1, executionCount)
-        assertTrue(BackupProgressBus.isSyncActive())
+        assertTrue(progressBus.isSyncActive())
         assertFalse(shadowService.isStoppedBySelf)
 
-        val secondIntent = Intent(app, BackupForegroundService::class.java)
-            .putExtra("extra_media_ids", longArrayOf(202L))
-        service.onStartCommand(secondIntent, 0, 2)
+        service.onStartCommand(startIntentFor(setOf(202L)), 0, 2)
         testScheduler.runCurrent()
 
         assertEquals(1, executionCount)
-        assertTrue(BackupProgressBus.isSyncActive())
+        assertTrue(progressBus.isSyncActive())
         assertFalse(shadowService.isStoppedBySelf)
 
         allowFinish.complete(Unit)
         testScheduler.advanceUntilIdle()
 
-        assertFalse(BackupProgressBus.isSyncActive())
+        assertFalse(progressBus.isSyncActive())
         assertTrue(shadowService.isStoppedBySelf)
         assertEquals(2, shadowService.stopSelfId)
     }
@@ -91,31 +128,82 @@ class BackupForegroundServiceTest {
         val shadowService = Shadows.shadowOf(service)
         var handedOffReached = false
 
-        service.dispatcher = StandardTestDispatcher(testScheduler)
-        service.syncExecutor = { _, onBeforeCoordinator ->
+        installRunner(StandardTestDispatcher(testScheduler)) { _, onBeforeCoordinator ->
             CompletableDeferred<Unit>().await()
             handedOffReached = true
             onBeforeCoordinator()
             true
         }
 
-        val startIntent = Intent(app, BackupForegroundService::class.java)
-            .putExtra("extra_media_ids", longArrayOf(101L))
-        service.onStartCommand(startIntent, 0, 1)
+        service.onStartCommand(startIntentFor(setOf(101L)), 0, 1)
         testScheduler.runCurrent()
 
-        assertTrue(BackupProgressBus.isSyncActive())
+        assertTrue(progressBus.isSyncActive())
         assertFalse(handedOffReached)
 
         val stopIntent = Intent(app, BackupForegroundService::class.java)
-            .setAction("com.m3n54.photosync.action.STOP_BACKUP")
+            .setAction(BackupForegroundService.ACTION_STOP)
         service.onStartCommand(stopIntent, 0, 2)
         testScheduler.advanceUntilIdle()
 
         assertFalse(handedOffReached)
-        assertFalse(BackupProgressBus.isSyncActive())
+        assertFalse(progressBus.isSyncActive())
         assertTrue(shadowService.isStoppedBySelf)
         assertEquals(2, shadowService.stopSelfId)
+    }
+
+    @Test
+    fun duplicateActionStopWhileCancellingDoesNotStopForegroundBeforeCleanupFinishes() = runTest {
+        val service = Robolectric.buildService(BackupForegroundService::class.java).create().get()
+        val shadowService = Shadows.shadowOf(service)
+        val cleanupGate = CompletableDeferred<Unit>()
+
+        installRunner(StandardTestDispatcher(testScheduler)) { _, onBeforeCoordinator ->
+            onBeforeCoordinator()
+            try {
+                CompletableDeferred<Unit>().await()
+            } finally {
+                withContext(NonCancellable) {
+                    cleanupGate.await()
+                    progressBus.release()
+                }
+            }
+            true
+        }
+
+        service.onStartCommand(startIntentFor(setOf(101L)), 0, 1)
+        testScheduler.runCurrent()
+
+        val stopIntent = Intent(app, BackupForegroundService::class.java)
+            .setAction(BackupForegroundService.ACTION_STOP)
+        // First ACTION_STOP moves job into Cancelling state (isActive=false, isCompleted=false).
+        service.onStartCommand(stopIntent, 0, 2)
+        testScheduler.runCurrent()
+        assertFalse(shadowService.isStoppedBySelf)
+
+        // Second ACTION_STOP while still in NonCancellable cleanup must NOT stop service early.
+        service.onStartCommand(stopIntent, 0, 3)
+        testScheduler.runCurrent()
+        assertFalse(shadowService.isStoppedBySelf)
+        assertTrue(progressBus.isSyncActive())
+
+        cleanupGate.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        assertFalse(progressBus.isSyncActive())
+        assertTrue(shadowService.isStoppedBySelf)
+        assertEquals(3, shadowService.stopSelfId)
+    }
+
+    @Test
+    fun enqueueRequestEvictsOnlyOldestEntryWhenAtCapacity() {
+        val max = BackupForegroundService.MAX_QUEUED_REQUESTS
+        val intents = (1L..(max + 2L)).map { id ->
+            BackupForegroundService.enqueueRequestForIntent(app, setOf(id))
+        }
+        assertEquals(max, BackupForegroundService.pendingRequestCount())
+        // Newest requests must still be queued while oldest two were evicted.
+        val newestReqId = intents.last().first
+        assertTrue(newestReqId > intents.first().first)
     }
 
     @Test
@@ -124,36 +212,32 @@ class BackupForegroundServiceTest {
         val shadowService = Shadows.shadowOf(service)
         val cleanupGate = CompletableDeferred<Unit>()
 
-        service.dispatcher = StandardTestDispatcher(testScheduler)
-        service.syncExecutor = { _, onBeforeCoordinator ->
+        installRunner(StandardTestDispatcher(testScheduler)) { _, onBeforeCoordinator ->
             onBeforeCoordinator()
             try {
                 CompletableDeferred<Unit>().await()
             } finally {
                 withContext(NonCancellable) {
                     cleanupGate.await()
-                    BackupProgressBus.release()
+                    progressBus.release()
                 }
             }
             true
         }
 
-        val startIntent = Intent(app, BackupForegroundService::class.java)
-            .putExtra("extra_media_ids", longArrayOf(101L))
-        service.onStartCommand(startIntent, 0, 1)
+        service.onStartCommand(startIntentFor(setOf(101L)), 0, 1)
         testScheduler.runCurrent()
-        assertTrue(BackupProgressBus.isSyncActive())
+        assertTrue(progressBus.isSyncActive())
 
         service.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         testScheduler.runCurrent()
-        // Bus remains held until NonCancellable cleanup finishes (no premature synchronous release).
-        assertTrue(BackupProgressBus.isSyncActive())
+        assertTrue(progressBus.isSyncActive())
         assertTrue(shadowService.isStoppedBySelf)
         assertEquals(1, shadowService.stopSelfId)
 
         cleanupGate.complete(Unit)
         testScheduler.advanceUntilIdle()
-        assertFalse(BackupProgressBus.isSyncActive())
+        assertFalse(progressBus.isSyncActive())
     }
 
     @Test
@@ -162,28 +246,23 @@ class BackupForegroundServiceTest {
         val shadowService = Shadows.shadowOf(service)
         val cleanupGate = CompletableDeferred<Unit>()
 
-        service.dispatcher = StandardTestDispatcher(testScheduler)
-        service.syncExecutor = { _, onBeforeCoordinator ->
+        installRunner(StandardTestDispatcher(testScheduler)) { _, onBeforeCoordinator ->
             onBeforeCoordinator()
             try {
                 CompletableDeferred<Unit>().await()
             } finally {
                 withContext(NonCancellable) {
                     cleanupGate.await()
-                    BackupProgressBus.release()
+                    progressBus.release()
                 }
             }
             true
         }
 
-        val firstIntent = Intent(app, BackupForegroundService::class.java)
-            .putExtra("extra_media_ids", longArrayOf(101L))
-        service.onStartCommand(firstIntent, 0, 1)
+        service.onStartCommand(startIntentFor(setOf(101L)), 0, 1)
         testScheduler.runCurrent()
 
-        val secondIntent = Intent(app, BackupForegroundService::class.java)
-            .putExtra("extra_media_ids", longArrayOf(202L))
-        service.onStartCommand(secondIntent, 0, 2)
+        service.onStartCommand(startIntentFor(setOf(202L)), 0, 2)
         testScheduler.runCurrent()
 
         service.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -194,7 +273,7 @@ class BackupForegroundServiceTest {
 
         cleanupGate.complete(Unit)
         testScheduler.advanceUntilIdle()
-        assertFalse(BackupProgressBus.isSyncActive())
+        assertFalse(progressBus.isSyncActive())
     }
 
     @Test
@@ -205,8 +284,7 @@ class BackupForegroundServiceTest {
         val secondFinishGate = CompletableDeferred<Unit>()
         var runCount = 0
 
-        service.dispatcher = StandardTestDispatcher(testScheduler)
-        service.syncExecutor = { _, onBeforeCoordinator ->
+        installRunner(StandardTestDispatcher(testScheduler)) { _, onBeforeCoordinator ->
             val currentRun = ++runCount
             onBeforeCoordinator()
             if (currentRun == 1) {
@@ -215,7 +293,7 @@ class BackupForegroundServiceTest {
                 } finally {
                     withContext(NonCancellable) {
                         firstCleanupGate.await()
-                        BackupProgressBus.release()
+                        progressBus.release()
                     }
                 }
             } else {
@@ -223,37 +301,32 @@ class BackupForegroundServiceTest {
                     secondFinishGate.await()
                 } finally {
                     withContext(NonCancellable) {
-                        BackupProgressBus.release()
+                        progressBus.release()
                     }
                 }
             }
             true
         }
 
-        val firstIntent = Intent(app, BackupForegroundService::class.java)
-            .putExtra("extra_media_ids", longArrayOf(101L))
-        service.onStartCommand(firstIntent, 0, 1)
+        service.onStartCommand(startIntentFor(setOf(101L)), 0, 1)
         testScheduler.runCurrent()
 
         service.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         testScheduler.runCurrent()
         assertEquals(1, shadowService.stopSelfId)
 
-        // Release bus so second intent can acquire it while first job's finally hasn't finished yet.
         firstCleanupGate.complete(Unit)
         testScheduler.runCurrent()
 
-        val secondIntent = Intent(app, BackupForegroundService::class.java)
-            .putExtra("extra_media_ids", longArrayOf(202L))
-        service.onStartCommand(secondIntent, 0, 2)
+        service.onStartCommand(startIntentFor(setOf(202L)), 0, 2)
         testScheduler.runCurrent()
 
         assertEquals(2, runCount)
-        assertTrue(BackupProgressBus.isSyncActive())
+        assertTrue(progressBus.isSyncActive())
 
         secondFinishGate.complete(Unit)
         testScheduler.advanceUntilIdle()
-        assertFalse(BackupProgressBus.isSyncActive())
+        assertFalse(progressBus.isSyncActive())
         assertEquals(2, shadowService.stopSelfId)
     }
 }
