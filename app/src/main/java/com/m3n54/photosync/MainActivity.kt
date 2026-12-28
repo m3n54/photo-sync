@@ -244,8 +244,10 @@ class MainActivity : ComponentActivity() {
                                             runCatching { startActivity(installIntent) }.onFailure {
                                                 settingsVm.notifyInstallError(getString(R.string.settings_update_install_error))
                                             }
-                                        }.onFailure {
-                                            settingsVm.notifyInstallError(getString(R.string.settings_update_install_error))
+                                        }.onFailure { err ->
+                                            val msg = (err as? SecurityException)?.message?.takeIf { it.isNotBlank() }
+                                                ?: getString(R.string.settings_update_install_error)
+                                            settingsVm.notifyInstallError(msg)
                                         }
                                     }
                                 }
