@@ -65,6 +65,7 @@ object DuplicateChecker {
             if (byId.fingerprint != fingerprint) return false
             return byId.status == SyncStatus.SYNCED || byId.status == SyncStatus.LOCAL_DELETED
         }
+        if (index.syncedBucketFingerprints.isEmpty()) return false
         return (bucketName to fingerprint) in index.syncedBucketFingerprints
     }
 

@@ -690,4 +690,58 @@ class SettingsViewModelTest {
         progressBus.release()
         auth.dispose()
     }
+
+    @Test
+    fun requestInstallUpdateHandlesPermissionCheckSecurityErrorsAndEmitsInstallIntent() = runTest {
+        val store = InMemoryAuthStore()
+        val auth = GoogleAuthManager(
+            context = app,
+            authStore = store,
+            httpClient = OkHttpClient(),
+            ioDispatcher = dispatcher,
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+        val fakeApk = java.io.File(app.cacheDir, "updates/update.apk")
+        var permitted = false
+        var failSecurity = false
+        val unknownIntent = android.content.Intent("action.UNKNOWN_SOURCES")
+        val installIntent = android.content.Intent("action.INSTALL_APK")
+
+        val vm = SettingsViewModel(
+            appContext = app,
+            authManager = auth,
+            authStore = store,
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher), dispatcher),
+            progressBus = progressBus,
+            accountDataCleaner = AccountDataCleaner(app, store, db, progressBus, dispatcher),
+            ioDispatcher = dispatcher,
+            canRequestPackageInstalls = { permitted },
+            createUnknownSourcesIntent = { unknownIntent },
+            createApkInstallIntent = {
+                if (failSecurity) throw SecurityException("Sertifikat tidak cocok")
+                installIntent
+            }
+        )
+
+        // 1. Permission missing -> emits unknown sources settings intent
+        vm.requestInstallUpdate(fakeApk)
+        val permEvent = vm.events.first() as SettingsEvent.LaunchInstallIntent
+        assertEquals("action.UNKNOWN_SOURCES", permEvent.intent.action)
+
+        // 2. Permitted but SecurityException -> surfaces specific SecurityException message
+        permitted = true
+        failSecurity = true
+        vm.requestInstallUpdate(fakeApk)
+        assertEquals("Sertifikat tidak cocok", vm.uiState.value.statusMessage)
+
+        // 3. Permitted & verified -> emits install intent
+        failSecurity = false
+        vm.requestInstallUpdate(fakeApk)
+        val okEvent = vm.events.first() as SettingsEvent.LaunchInstallIntent
+        assertEquals("action.INSTALL_APK", okEvent.intent.action)
+
+        vm.viewModelScope.cancel()
+        auth.dispose()
+    }
 }

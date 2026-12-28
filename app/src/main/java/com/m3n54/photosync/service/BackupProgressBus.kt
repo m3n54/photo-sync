@@ -27,7 +27,7 @@ class BackupProgressBus {
 
     fun isStopRequested(): Boolean = stopRequested.get()
 
-    fun tryAcquire(): Boolean = tryAcquireGeneration() != null
+    internal fun tryAcquire(): Boolean = tryAcquireGeneration() != null
 
     fun tryAcquireGeneration(): Long? = acquireLocked(markRunning = false, initialTotalCount = 0)
 
@@ -78,7 +78,7 @@ class BackupProgressBus {
         jobToCancel?.cancel(CancellationException("Backup dihentikan oleh pengguna"))
     }
 
-    fun release() {
+    internal fun release() {
         synchronized(lock) {
             _progress.update { current ->
                 if (current.isRunning) current.copy(isRunning = false, currentFileName = "")
@@ -114,7 +114,7 @@ class BackupProgressBus {
         } ?: false
     }
 
-    fun update(value: SyncProgress) {
+    internal fun update(value: SyncProgress) {
         synchronized(lock) {
             _progress.value = value
         }

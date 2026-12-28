@@ -32,7 +32,8 @@ class SyncRunCoordinator(
     }
 
     /**
-     * Executes a sync run assuming the caller already holds [BackupProgressBus.tryAcquire].
+     * Executes a sync run assuming the caller already holds a generation from
+     * [BackupProgressBus.tryAcquireForBackup] or [BackupProgressBus.tryAcquireGeneration].
      * Always recovers stale uploading rows and releases [BackupProgressBus] in `finally`.
      */
     suspend fun runWithExistingLock(

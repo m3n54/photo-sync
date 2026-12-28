@@ -144,4 +144,25 @@ class AccountDataCleanerTest {
         assertEquals(0, db.syncItemDao().getAll().size)
         assertNull(db.folderAlbumDao().getByBucket("Camera"))
     }
+
+    @Test
+    fun awaitStartupCleanWithCallerOwnedBusGenerationWipesWithoutSelfDeadlock() = runTest {
+        db.syncItemDao().upsert(
+            SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L, "sha-1")
+        )
+        db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "a1", "Camera", 1L))
+        val store = InMemoryAuthStore().apply { markPendingAccountDbWipe() }
+        val bus = BackupProgressBus()
+        val heldGen = bus.tryAcquireForBackup(initialTotalCount = 1)!!
+        val cleaner = AccountDataCleaner(app, store, db, bus, dispatcher)
+
+        cleaner.awaitStartupClean(heldBusGeneration = heldGen)
+
+        assertFalse(store.hasPendingAccountDbWipe())
+        assertEquals(0, db.syncItemDao().getAll().size)
+        assertNull(db.folderAlbumDao().getByBucket("Camera"))
+        assertTrue(bus.isSyncActive())
+        assertEquals(heldGen, bus.currentGeneration())
+        bus.releaseIfGeneration(heldGen)
+    }
 }

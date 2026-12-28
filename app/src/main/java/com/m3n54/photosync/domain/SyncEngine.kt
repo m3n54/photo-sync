@@ -55,12 +55,8 @@ class SyncEngine(
                 if (!isEpochValid(startEpoch)) break
                 var albumId: String? = null
                 try {
-                    albumId = retryPolicy.execute {
-                        if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
-                        tokenProvider.withFreshAccessToken { token ->
-                            if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
-                            albumResolver.resolveOrCreateAlbumId(token, bucketName)
-                        }
+                    albumId = executeWithEpochAndToken(startEpoch) { token ->
+                        albumResolver.resolveOrCreateAlbumId(token, bucketName)
                     }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -109,40 +105,34 @@ class SyncEngine(
                                 )
                             }
                             try {
-                                var uploadResult: UploadResult? = null
-                                retryPolicy.execute {
-                                    if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
-                                    tokenProvider.withFreshAccessToken { token ->
-                                        if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
-                                        uploadResult = apiClient.uploadResumable(
-                                            accessToken = token,
-                                            contentUri = item.contentUri,
-                                            fileName = item.displayName,
-                                            mimeType = item.mimeType,
-                                            sizeBytes = item.sizeBytes
-                                        ) { uploadedBytes, totalBytes ->
-                                            val now = System.currentTimeMillis()
-                                            if ((now - lastEmitMs >= PROGRESS_THROTTLE_MS || uploadedBytes >= totalBytes) &&
-                                                isEpochValid(startEpoch)
-                                            ) {
-                                                lastEmitMs = now
-                                                onProgress(
-                                                    SyncProgress(
-                                                        isRunning = true,
-                                                        currentIndex = processedIndex,
-                                                        totalCount = items.size,
-                                                        currentFileName = item.displayName,
-                                                        currentBytesUploaded = uploadedBytes,
-                                                        currentBytesTotal = totalBytes,
-                                                        completedCount = completed,
-                                                        failedCount = failed
-                                                    )
+                                val result = executeWithEpochAndToken(startEpoch) { token ->
+                                    apiClient.uploadResumable(
+                                        accessToken = token,
+                                        contentUri = item.contentUri,
+                                        fileName = item.displayName,
+                                        mimeType = item.mimeType,
+                                        sizeBytes = item.sizeBytes
+                                    ) { uploadedBytes, totalBytes ->
+                                        val now = System.currentTimeMillis()
+                                        if ((now - lastEmitMs >= PROGRESS_THROTTLE_MS || uploadedBytes >= totalBytes) &&
+                                            isEpochValid(startEpoch)
+                                        ) {
+                                            lastEmitMs = now
+                                            onProgress(
+                                                SyncProgress(
+                                                    isRunning = true,
+                                                    currentIndex = processedIndex,
+                                                    totalCount = items.size,
+                                                    currentFileName = item.displayName,
+                                                    currentBytesUploaded = uploadedBytes,
+                                                    currentBytesTotal = totalBytes,
+                                                    completedCount = completed,
+                                                    failedCount = failed
                                                 )
-                                            }
+                                            )
                                         }
                                     }
                                 }
-                                val result = uploadResult ?: throw IllegalStateException("Upload token kosong")
                                 uploadedChunk.add(UploadedEntry(item, result.uploadToken, result.contentSha256))
                             } catch (ce: CancellationException) {
                                 throw ce
@@ -262,12 +252,8 @@ class SyncEngine(
                 if (httpEx.statusCode in RETRYABLE_ALBUM_ERROR_CODES) {
                     if (!isEpochValid(startEpoch)) return
                     albumResolver.evictBucket(bucketName)
-                    activeAlbumId = retryPolicy.execute {
-                        if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
-                        tokenProvider.withFreshAccessToken { token ->
-                            if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
-                            albumResolver.resolveOrCreateAlbumId(token, bucketName)
-                        }
+                    activeAlbumId = executeWithEpochAndToken(startEpoch) { token ->
+                        albumResolver.resolveOrCreateAlbumId(token, bucketName)
                     }
                     activeAlbumIdForFailure = activeAlbumId
                     onAlbumResolved(activeAlbumId)
@@ -378,21 +364,30 @@ class SyncEngine(
 
     private fun isEpochValid(startEpoch: Long): Boolean = tokenProvider.currentEpoch() == startEpoch
 
+    private suspend fun <T> executeWithEpochAndToken(
+        startEpoch: Long,
+        block: suspend (String) -> T
+    ): T {
+        return retryPolicy.execute {
+            if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
+            tokenProvider.withFreshAccessToken { token ->
+                if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
+                block(token)
+            }
+        }
+    }
+
     private suspend fun batchCreateWithRetry(
         albumId: String,
         entries: List<UploadedEntry>,
         startEpoch: Long
     ): List<BatchCreateOutcome> {
-        return retryPolicy.execute {
-            if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
-            tokenProvider.withFreshAccessToken { token ->
-                if (!isEpochValid(startEpoch)) throw AuthExpiredException("Sesi akun berubah.")
-                apiClient.batchCreateMediaItems(
-                    accessToken = token,
-                    albumId = albumId,
-                    items = entries.map { BatchUploadItem(it.item.displayName, it.uploadToken) }
-                )
-            }
+        return executeWithEpochAndToken(startEpoch) { token ->
+            apiClient.batchCreateMediaItems(
+                accessToken = token,
+                albumId = albumId,
+                items = entries.map { BatchUploadItem(it.item.displayName, it.uploadToken) }
+            )
         }
     }
 

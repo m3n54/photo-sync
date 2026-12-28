@@ -9,6 +9,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
+import com.m3n54.photosync.data.media.ContentHasher.toHexString
 import java.io.File
 import java.security.MessageDigest
 
@@ -169,7 +170,7 @@ object ApkInstallerHelper {
         return signatures.map { sig ->
             MessageDigest.getInstance("SHA-256")
                 .digest(sig.toByteArray())
-                .joinToString("") { "%02x".format(it) }
+                .toHexString()
         }.toSet()
     }
 }

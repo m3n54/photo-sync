@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
@@ -55,6 +56,11 @@ data class MediaItemWithStatus(
     val canDeleteLocal: Boolean = false
 )
 
+sealed interface GalleryGridItem {
+    data class DateHeader(val dateLabel: String) : GalleryGridItem
+    data class MediaTile(val entry: MediaItemWithStatus) : GalleryGridItem
+}
+
 data class GalleryDateSection(
     val dateLabel: String,
     val items: List<MediaItemWithStatus>
@@ -63,6 +69,7 @@ data class GalleryDateSection(
 data class GalleryUiState(
     val items: List<MediaItemWithStatus> = emptyList(),
     val groupedSections: List<GalleryDateSection> = emptyList(),
+    val gridItems: List<GalleryGridItem> = emptyList(),
     val buckets: List<String> = emptyList(),
     val selectedBucket: String? = null,
     val selectedIds: Set<Long> = emptySet(),
@@ -120,7 +127,13 @@ object GalleryStateMapper {
             null
         }
 
-        val allMerged = media.map { item ->
+        val scopedMedia = if (effectiveBucket == null) {
+            media
+        } else {
+            media.filter { it.bucketName == effectiveBucket }
+        }
+
+        val filtered = scopedMedia.map { item ->
             val record = index.recordsById[item.mediaStoreId]
             val status = when {
                 record?.status == SyncStatus.LOCAL_DELETED && record.fingerprint == item.fingerprint ->
@@ -139,12 +152,6 @@ object GalleryStateMapper {
                 errorMessage = if (status == SyncStatus.FAILED) record?.errorMessage else null,
                 canDeleteLocal = canDeleteLocal
             )
-        }
-
-        val filtered = if (effectiveBucket == null) {
-            allMerged
-        } else {
-            allMerged.filter { it.media.bucketName == effectiveBucket }
         }
 
         val zone = ZoneId.systemDefault()
@@ -190,13 +197,20 @@ object GalleryStateMapper {
             }
         }
 
-        val groupedSections = sectionsMap.entries.map { (label, groupItems) ->
-            GalleryDateSection(label, groupItems)
+        val groupedSections = ArrayList<GalleryDateSection>(sectionsMap.size)
+        val gridItems = ArrayList<GalleryGridItem>(filtered.size + sectionsMap.size)
+        for ((label, groupItems) in sectionsMap) {
+            groupedSections.add(GalleryDateSection(label, groupItems))
+            gridItems.add(GalleryGridItem.DateHeader(label))
+            for (entry in groupItems) {
+                gridItems.add(GalleryGridItem.MediaTile(entry))
+            }
         }
 
         return GalleryUiState(
             items = filtered,
             groupedSections = groupedSections,
+            gridItems = gridItems,
             buckets = buckets,
             selectedBucket = effectiveBucket,
             visibleIdSet = visibleIdSet,
@@ -286,11 +300,11 @@ class GalleryViewModel(
 
     private val mergedStateFlow = combine(
         mediaCacheRepo.mediaFlow,
-        syncItemDao.observeGalleryRecords(),
+        syncItemDao.observeGalleryRecords().conflate(),
         selectedBucket,
         folderScopeFlow
     ) { media, records, bucket, (monitorAll, monitoredFolders) ->
-        val merged = GalleryStateMapper.mergeRecords(
+        GalleryStateMapper.mergeRecords(
             media = media,
             records = records,
             selectedBucket = bucket,
@@ -299,10 +313,6 @@ class GalleryViewModel(
                 monitoredFolders = monitoredFolders
             )
         )
-        if (bucket != null && media.isNotEmpty() && merged.selectedBucket == null) {
-            selectedBucket.value = null
-        }
-        merged
     }.flowOn(defaultDispatcher)
 
     val uiState: StateFlow<GalleryUiState> = combine(
@@ -459,14 +469,16 @@ class GalleryViewModel(
                         )
                     }
                     pendingDeleteIds = verified.map { it.mediaStoreId }
-                    runCatching {
+                    try {
                         val sender = MediaDeleteHelper.createDeleteIntentSender(
                             contentResolver,
                             verified.map { it.contentUri }
                         )
                         awaitingUserAction = true
                         _freeUpEvents.send(FreeUpEvent.LaunchSystemDelete(sender))
-                    }.onFailure {
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
                         awaitingUserAction = false
                         pendingDeleteIds = emptyList()
                         _freeUpEvents.trySend(FreeUpEvent.ShowToast(R.string.free_up_permission_error))
@@ -500,6 +512,13 @@ class GalleryViewModel(
                 }
             }
         }
+    }
+
+    fun reconcileOrphanedPendingDelete() {
+        if (freeUpInProgress.value || pendingDeleteIds.isEmpty()) return
+        val orphaned = pendingDeleteIds
+        pendingDeleteIds = emptyList()
+        markLocalDeleted(orphaned)
     }
 
     fun onSystemDeleteResult(approved: Boolean) {

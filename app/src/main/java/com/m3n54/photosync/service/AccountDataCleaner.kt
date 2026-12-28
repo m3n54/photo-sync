@@ -42,31 +42,40 @@ class AccountDataCleaner internal constructor(
     private val startupMutex = Mutex()
     private val startupReadyDeferred = CompletableDeferred<Unit>()
 
-    suspend fun awaitStartupClean() = withContext(ioDispatcher) {
+    suspend fun awaitStartupClean(heldBusGeneration: Long? = null) = withContext(ioDispatcher) {
         if (startupReadyDeferred.isCompleted && !authStore.hasPendingAccountDbWipe()) return@withContext
-        ensureStartupClean()
+        ensureStartupClean(heldBusGeneration)
         startupReadyDeferred.await()
     }
 
-    suspend fun ensureStartupClean() = withContext(ioDispatcher) {
+    suspend fun ensureStartupClean(heldBusGeneration: Long? = null) = withContext(ioDispatcher) {
         startupMutex.withLock {
             // Probe EncryptedAuthStore before checking flags so Keystore corruption marks pending_account_db_wipe.
             runCatching { authStore.loadAccountSub() }
             if (authStore.hasPendingAccountDbWipe()) {
                 withContext(NonCancellable) {
-                    val gen = progressBus.tryAcquireGeneration()
-                    if (gen != null) {
-                        try {
-                            clearTablesAtomically()
-                            BackupNotificationHelper.cancelNotification(appContext)
-                            authStore.clearPendingAccountDbWipe()
-                        } finally {
-                            progressBus.releaseIfGeneration(gen)
-                        }
+                    val callerOwnsBus = heldBusGeneration != null &&
+                        progressBus.currentGeneration() == heldBusGeneration &&
+                        progressBus.isSyncActive()
+                    if (callerOwnsBus) {
+                        clearTablesAtomically()
+                        BackupNotificationHelper.cancelNotification(appContext)
+                        authStore.clearPendingAccountDbWipe()
                     } else {
-                        val isIdle = wipeAccountData(stopActiveSync = true)
-                        if (!isIdle) {
-                            throw IllegalStateException("Active sync did not stop before DB wipe.")
+                        val gen = progressBus.tryAcquireGeneration()
+                        if (gen != null) {
+                            try {
+                                clearTablesAtomically()
+                                BackupNotificationHelper.cancelNotification(appContext)
+                                authStore.clearPendingAccountDbWipe()
+                            } finally {
+                                progressBus.releaseIfGeneration(gen)
+                            }
+                        } else {
+                            val isIdle = wipeAccountData(stopActiveSync = true)
+                            if (!isIdle) {
+                                throw IllegalStateException("Active sync did not stop before DB wipe.")
+                            }
                         }
                     }
                 }
@@ -100,14 +109,23 @@ class AccountDataCleaner internal constructor(
             !progressBus.isSyncActive()
         }
 
-        clearTablesAtomically()
-        BackupNotificationHelper.cancelNotification(appContext)
+        val wipeGen = if (isIdle) progressBus.tryAcquireGeneration() else null
+        try {
+            clearTablesAtomically()
+            BackupNotificationHelper.cancelNotification(appContext)
 
-        if (isIdle) {
-            authStore.clearPendingAccountDbWipe()
-            progressBus.resetAll()
+            if (isIdle && (wipeGen != null || !progressBus.isSyncActive())) {
+                authStore.clearPendingAccountDbWipe()
+                progressBus.resetAll()
+                true
+            } else {
+                false
+            }
+        } finally {
+            if (wipeGen != null) {
+                progressBus.releaseIfGeneration(wipeGen)
+            }
         }
-        isIdle
     }
 
     private suspend fun clearTablesAtomically() {

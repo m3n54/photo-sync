@@ -32,9 +32,9 @@ import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
 class AppContainer(context: Context) {
-    val appContext: Context = context.applicationContext
+    private val appContext: Context = context.applicationContext
 
-    val httpClient: OkHttpClient by lazy {
+    private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(180, TimeUnit.SECONDS)
@@ -43,14 +43,24 @@ class AppContainer(context: Context) {
     }
 
     val progressBus: BackupProgressBus by lazy { BackupProgressBus() }
-    val database: SyncDatabase by lazy { SyncDatabase.getInstance(appContext) }
-    val prefsStore: SyncPreferencesStore by lazy { SyncPreferencesStore.getInstance(appContext) }
-    val authStore: AuthStore by lazy { EncryptedAuthStore(appContext) }
+    private val database: SyncDatabase by lazy { SyncDatabase.getInstance(appContext) }
+    private val prefsStore: SyncPreferencesStore by lazy { SyncPreferencesStore.getInstance(appContext) }
+    private val authStore: AuthStore by lazy { EncryptedAuthStore(appContext) }
     val authManager: GoogleAuthManager by lazy { GoogleAuthManager(appContext, authStore, httpClient) }
-    val mediaRepo: MediaStoreRepository by lazy { MediaStoreRepository(appContext.contentResolver) }
-    val mediaCacheRepo: MediaCacheRepository by lazy { MediaCacheRepository(mediaRepo) }
-    val apiClient: PhotosApiClient by lazy { PhotosApiClient(httpClient, appContext.contentResolver) }
-    val appUpdateClient: AppUpdateClient by lazy { AppUpdateClient(httpClient = httpClient) }
+    private val mediaRepo: MediaStoreRepository by lazy { MediaStoreRepository(appContext.contentResolver) }
+    private val mediaCacheRepo: MediaCacheRepository by lazy { MediaCacheRepository(mediaRepo) }
+    private val apiClient: PhotosApiClient by lazy { PhotosApiClient(httpClient, appContext.contentResolver) }
+    private val appUpdateClient: AppUpdateClient by lazy { AppUpdateClient(httpClient = httpClient) }
+
+    fun warmPreferences() {
+        prefsStore.currentSettings()
+    }
+
+    fun currentSyncSettings() = prefsStore.currentSettings()
+
+    fun trimMediaCacheIfUnused() {
+        mediaCacheRepo.clearIfUnused()
+    }
 
     val accountDataCleaner: AccountDataCleaner by lazy {
         AccountDataCleaner(

@@ -2,6 +2,7 @@ package com.m3n54.photosync.data.remote
 
 import com.m3n54.photosync.BuildConfig
 import com.m3n54.photosync.core.network.awaitResponse
+import com.m3n54.photosync.data.media.ContentHasher.toHexString
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -31,8 +32,9 @@ fun interface UpdateUrlPolicy {
 }
 
 object GitHubReleaseUrlPolicy : UpdateUrlPolicy {
-    private const val REPO_PATH_PREFIX = "/m3n54/photo-sync/"
-    private const val API_REPO_PATH_PREFIX = "/repos/m3n54/photo-sync/"
+    internal const val REPO_SLUG = "m3n54/photo-sync"
+    private const val REPO_PATH_PREFIX = "/$REPO_SLUG/"
+    private const val API_REPO_PATH_PREFIX = "/repos/$REPO_SLUG/"
     private val ALLOWED_CDN_HOSTS = setOf(
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com"
@@ -362,7 +364,7 @@ class AppUpdateClient(
                 if (!hasZipMagicHeader(tempFile)) {
                     throw UpdateException("File yang diunduh bukan APK valid")
                 }
-                val actualSha256 = sha256Digest.digest().joinToString("") { "%02x".format(it) }
+                val actualSha256 = sha256Digest.digest().toHexString()
                 if (!MessageDigest.isEqual(
                         actualSha256.lowercase(Locale.ROOT).toByteArray(),
                         expectedSha256.lowercase(Locale.ROOT).toByteArray()
@@ -525,7 +527,7 @@ class AppUpdateClient(
 
     companion object {
         const val DEFAULT_LATEST_RELEASE_URL =
-            "https://api.github.com/repos/m3n54/photo-sync/releases/latest"
+            "https://api.github.com/repos/${GitHubReleaseUrlPolicy.REPO_SLUG}/releases/latest"
         const val MAX_APK_BYTES = 200L * 1024L * 1024L
         private const val MAX_METADATA_BYTES = 1L * 1024L * 1024L
         private const val MAX_SHA256_BYTES = 4L * 1024L

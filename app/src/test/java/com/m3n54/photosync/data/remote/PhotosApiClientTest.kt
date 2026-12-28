@@ -345,4 +345,46 @@ class PhotosApiClientTest {
         }
         assertTrue(threwTransient)
     }
+
+    @Test
+    fun rejectsPrematureFinalStatusBeforeFinalChunkAndRetriesHttp410WithoutQuery() = runTest {
+        val sampleFile = File(context.cacheDir, "premature_final.bin").apply {
+            writeBytes("ABCDEFGH".toByteArray()) // 8 bytes, chunk=4
+        }
+        val base = server.url("/").toString().trimEnd('/')
+
+        // Case 1: Non-final chunk (4/8 bytes) returns X-Goog-Upload-Status: final -> must throw TransientApiException
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-URL", "$base/up/session-premature")
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-Status", "final")
+                .setBody("premature-token")
+        )
+        var prematureFailed = false
+        try {
+            client.uploadResumable("tok", Uri.fromFile(sampleFile), "premature.bin", "image/jpeg", 8L)
+        } catch (_: TransientApiException) {
+            prematureFailed = true
+        }
+        assertTrue(prematureFailed)
+        assertEquals(2, server.requestCount) // start + chunk 1 only, no redundant query
+
+        // Case 2: HTTP 410 on chunk upload throws TransientApiException immediately without redundant query
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-URL", "$base/up/session-410")
+        )
+        server.enqueue(MockResponse().setResponseCode(410).setBody("gone"))
+        var expiredFailed = false
+        try {
+            client.uploadResumable("tok", Uri.fromFile(sampleFile), "expired.bin", "image/jpeg", 8L)
+        } catch (_: TransientApiException) {
+            expiredFailed = true
+        }
+        assertTrue(expiredFailed)
+        assertEquals(4, server.requestCount) // +2 (start + 410 chunk), no query
+    }
 }

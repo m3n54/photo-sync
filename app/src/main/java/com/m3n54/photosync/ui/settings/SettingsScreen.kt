@@ -49,7 +49,7 @@ import java.util.Locale
 fun SettingsScreen(
     uiState: SettingsUiState,
     onBack: () -> Unit,
-    onLoginViaOpera: () -> Unit,
+    onLoginClick: () -> Unit,
     onSignOut: () -> Unit,
     onToggleAutoBackup: (Boolean) -> Unit,
     onToggleWifiOnly: (Boolean) -> Unit,
@@ -124,7 +124,7 @@ fun SettingsScreen(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = onLoginViaOpera,
+                            onClick = onLoginClick,
                             enabled = canLaunchLogin
                         ) {
                             Text(

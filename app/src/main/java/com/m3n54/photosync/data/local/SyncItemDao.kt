@@ -18,8 +18,14 @@ data class GallerySyncRecord(
     val bucketName: String,
     val status: SyncStatus,
     val errorMessage: String?,
+    val googleMediaItemId: String?,
+    val contentSha256: String?
+) {
     val hasVerifiedBackupProof: Boolean
-)
+        get() = status == SyncStatus.SYNCED &&
+            !googleMediaItemId.isNullOrBlank() &&
+            !contentSha256.isNullOrBlank()
+}
 
 fun SyncedItemEntity.toGallerySyncRecord(): GallerySyncRecord = GallerySyncRecord(
     mediaStoreId = mediaStoreId,
@@ -27,9 +33,8 @@ fun SyncedItemEntity.toGallerySyncRecord(): GallerySyncRecord = GallerySyncRecor
     bucketName = bucketName,
     status = status,
     errorMessage = if (status == SyncStatus.FAILED) errorMessage else null,
-    hasVerifiedBackupProof = status == SyncStatus.SYNCED &&
-        !googleMediaItemId.isNullOrBlank() &&
-        !contentSha256.isNullOrBlank()
+    googleMediaItemId = googleMediaItemId,
+    contentSha256 = contentSha256
 )
 
 @Dao
@@ -41,9 +46,7 @@ interface SyncItemDao {
         """
         SELECT mediaStoreId, fingerprint, bucketName, status,
                CASE WHEN status = 'FAILED' THEN errorMessage ELSE NULL END AS errorMessage,
-               (status = 'SYNCED'
-                AND googleMediaItemId IS NOT NULL AND TRIM(googleMediaItemId) != ''
-                AND contentSha256 IS NOT NULL AND TRIM(contentSha256) != '') AS hasVerifiedBackupProof
+               googleMediaItemId, contentSha256
         FROM synced_items
         """
     )
@@ -56,9 +59,7 @@ interface SyncItemDao {
         """
         SELECT mediaStoreId, fingerprint, bucketName, status,
                CASE WHEN status = 'FAILED' THEN errorMessage ELSE NULL END AS errorMessage,
-               (status = 'SYNCED'
-                AND googleMediaItemId IS NOT NULL AND TRIM(googleMediaItemId) != ''
-                AND contentSha256 IS NOT NULL AND TRIM(contentSha256) != '') AS hasVerifiedBackupProof
+               googleMediaItemId, contentSha256
         FROM synced_items
         """
     )

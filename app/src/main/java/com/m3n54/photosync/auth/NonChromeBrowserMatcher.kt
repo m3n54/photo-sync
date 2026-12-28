@@ -33,23 +33,23 @@ class NonChromeBrowserMatcher : BrowserMatcher {
     }
 
     companion object {
-        val CHROME_PACKAGES = setOf(
+        internal val CHROME_PACKAGES = setOf(
             "com.android.chrome",
             "com.chrome.beta",
             "com.chrome.dev",
             "com.chrome.canary"
         )
 
-        val PINNED_BROWSER_PRIORITY = listOf(
+        internal val PINNED_BROWSER_PRIORITY = listOf(
             Browsers.Firefox.PACKAGE_NAME,
             Browsers.SBrowser.PACKAGE_NAME
         )
 
-        val VERIFIED_SIGNATURE_PINS: Map<String, Set<String>> = mapOf(
+        internal val VERIFIED_SIGNATURE_PINS: Map<String, Set<String>> = mapOf(
             Browsers.Firefox.PACKAGE_NAME to Browsers.Firefox.SIGNATURE_SET,
             Browsers.SBrowser.PACKAGE_NAME to Browsers.SBrowser.SIGNATURE_SET
         )
 
-        val TRUSTED_PACKAGES: Set<String> = VERIFIED_SIGNATURE_PINS.keys
+        internal val TRUSTED_PACKAGES: Set<String> = VERIFIED_SIGNATURE_PINS.keys
     }
 }

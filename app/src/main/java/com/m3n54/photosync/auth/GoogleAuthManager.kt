@@ -106,8 +106,12 @@ class GoogleAuthManager(
     private var cachedState: AuthState? = null
 
     @Volatile
+    private var accountSwitchInProgress: Boolean = false
+
+    @Volatile
     private var activeAuthService: AuthorizationService? = null
     private val serviceLock = Any()
+    private val authIntentGeneration = AtomicLong(0L)
 
     private val serviceConfig = AuthorizationServiceConfiguration(
         Uri.parse("https://accounts.google.com/o/oauth2/v2/auth"),
@@ -130,17 +134,16 @@ class GoogleAuthManager(
         }
     }
 
-    fun resolveClientId(): String = BuildConfig.GOOGLE_CLIENT_ID.trim()
+    private fun resolveClientId(): String = BuildConfig.GOOGLE_CLIENT_ID.trim()
 
-    fun resolveRedirectUri(): Uri = Uri.parse("${BuildConfig.OAUTH_REDIRECT_SCHEME}:/oauth2redirect")
+    private fun resolveRedirectUri(): Uri = Uri.parse("${BuildConfig.OAUTH_REDIRECT_SCHEME}:/oauth2redirect")
 
-    fun resolvePreferredBrowser(): BrowserDescriptor? {
+    private fun resolvePreferredBrowser(): BrowserDescriptor? {
         val browsers = browsersProvider()
         return matcher.selectBestBrowser(browsers)
     }
 
-    private fun buildPinnedAuthServiceLocked(pinnedBrowser: BrowserDescriptor): AuthorizationService {
-        activeAuthService?.dispose()
+    private fun buildPinnedAuthService(pinnedBrowser: BrowserDescriptor): AuthorizationService {
         val exactMatcher = BrowserMatcher { descriptor ->
             descriptor.packageName == pinnedBrowser.packageName &&
                 descriptor.useCustomTab == pinnedBrowser.useCustomTab &&
@@ -149,10 +152,11 @@ class GoogleAuthManager(
         val config = AppAuthConfiguration.Builder()
             .setBrowserMatcher(exactMatcher)
             .build()
-        return AuthorizationService(appContext, config).also { activeAuthService = it }
+        return AuthorizationService(appContext, config)
     }
 
     fun createAuthIntent(): Intent {
+        val intentGen = authIntentGeneration.get()
         val clientId = resolveClientId()
         require(OAuthClientIdValidator.isValid(clientId)) {
             "GOOGLE_CLIENT_ID di local.properties kosong atau tidak valid. Isi lalu rebuild APK."
@@ -172,19 +176,35 @@ class GoogleAuthManager(
             .setPrompt("select_account")
             .build()
 
-        return synchronized(serviceLock) {
-            val pinnedService = buildPinnedAuthServiceLocked(selectedBrowser)
-            try {
-                val customTabsIntent = pinnedService.createCustomTabsIntentBuilder(request.toUri()).build()
-                pinnedService.getAuthorizationRequestIntent(request, customTabsIntent)
-            } catch (t: Throwable) {
-                pinnedService.dispose()
-                if (activeAuthService === pinnedService) {
-                    activeAuthService = null
-                }
-                throw t
+        val pinnedService = buildPinnedAuthService(selectedBrowser)
+        val authIntent = try {
+            val customTabsIntent = pinnedService.createCustomTabsIntentBuilder(request.toUri()).build()
+            pinnedService.getAuthorizationRequestIntent(request, customTabsIntent)
+        } catch (t: Throwable) {
+            runCatching { pinnedService.dispose() }
+            throw t
+        }
+
+        val previousService: AuthorizationService?
+        val cancelledConcurrently: Boolean
+        synchronized(serviceLock) {
+            if (authIntentGeneration.get() != intentGen) {
+                previousService = null
+                cancelledConcurrently = true
+            } else {
+                previousService = activeAuthService
+                activeAuthService = pinnedService
+                cancelledConcurrently = false
             }
         }
+        if (cancelledConcurrently) {
+            runCatching { pinnedService.dispose() }
+            throw CancellationException("Sesi login dibatalkan.")
+        }
+        if (previousService != null) {
+            runCatching { previousService.dispose() }
+        }
+        return authIntent
     }
 
     suspend fun handleAuthResponse(
@@ -219,26 +239,44 @@ class GoogleAuthManager(
             val hadPreviousSession = hadPreviousAuthorized || previousSub != null
             val accountChanged = hadPreviousSession &&
                 (previousSub == null || previousSub != claims.sub)
+            val newTokenForRollback = tokenResponse.refreshToken ?: tokenResponse.accessToken
 
             withContext(NonCancellable + ioDispatcher) {
-                if (accountChanged) {
-                    synchronized(stateLock) {
+                val needsWipe = synchronized(stateLock) {
+                    val pendingWipe = authStore.hasPendingAccountDbWipe()
+                    val shouldWipe = accountChanged || pendingWipe
+                    if (shouldWipe) {
+                        accountSwitchInProgress = true
                         authEpoch.incrementAndGet()
                         authStore.markPendingAccountDbWipe()
                     }
-                    val cleanedCleanly = onBeforePublishAccountSwitch?.invoke() ?: true
-                    if (!cleanedCleanly) {
-                        throw IllegalStateException(
-                            "Backup akun sebelumnya belum berhenti. Coba ganti akun lagi beberapa saat."
-                        )
-                    }
+                    shouldWipe
                 }
-                synchronized(stateLock) {
-                    if (!accountChanged) {
-                        authEpoch.incrementAndGet()
+                try {
+                    if (needsWipe) {
+                        val cleanedCleanly = try {
+                            onBeforePublishAccountSwitch?.invoke() ?: true
+                        } catch (err: Throwable) {
+                            revokeTokenBestEffort(newTokenForRollback)
+                            throw err
+                        }
+                        if (!cleanedCleanly) {
+                            revokeTokenBestEffort(newTokenForRollback)
+                            throw IllegalStateException(
+                                "Backup akun sebelumnya belum berhenti. Coba ganti akun lagi beberapa saat."
+                            )
+                        }
                     }
-                    cachedState = state
-                    authStore.saveSession(state, claims.email, claims.sub)
+                    synchronized(stateLock) {
+                        authEpoch.incrementAndGet()
+                        cachedState = state
+                        authStore.saveSession(state, claims.email, claims.sub)
+                        accountSwitchInProgress = false
+                    }
+                } finally {
+                    synchronized(stateLock) {
+                        accountSwitchInProgress = false
+                    }
                 }
                 refreshSession()
             }
@@ -276,6 +314,9 @@ class GoogleAuthManager(
     private suspend fun obtainAccessToken(forceRefresh: Boolean): String = tokenMutex.withLock {
         val startEpoch = authEpoch.get()
         val (needsRefresh, existingToken, beforeAccessToken, beforeExpiry, refreshRequest) = synchronized(stateLock) {
+            if (accountSwitchInProgress) {
+                throw AuthExpiredException("Sedang mengganti akun, silakan tunggu sebentar.")
+            }
             val state = loadOrCacheStateLocked()
                 ?: throw AuthExpiredException("Belum login ke akun Google pribadi.")
             val snapshot = AuthState.jsonDeserialize(state.jsonSerializeString())
@@ -287,7 +328,7 @@ class GoogleAuthManager(
                 try {
                     snapshot.createTokenRefreshRequest()
                 } catch (_: Exception) {
-                    throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang via Opera.")
+                    throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang di Pengaturan.")
                 }
             } else {
                 null
@@ -305,11 +346,11 @@ class GoogleAuthManager(
             existingToken to null
         } else {
             val req = refreshRequest
-                ?: throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang via Opera.")
+                ?: throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang di Pengaturan.")
             try {
                 val tokenResp = performTokenRequest(req)
                 val updated = synchronized(stateLock) {
-                    if (authEpoch.get() != startEpoch) {
+                    if (authEpoch.get() != startEpoch || accountSwitchInProgress) {
                         throw AuthExpiredException("Sesi akun telah ditutup.")
                     }
                     val current = loadOrCacheStateLocked()
@@ -319,7 +360,7 @@ class GoogleAuthManager(
                     copy
                 }
                 val newTok = tokenResp.accessToken
-                    ?: throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang via Opera.")
+                    ?: throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang di Pengaturan.")
                 newTok to updated
             } catch (ce: CancellationException) {
                 throw ce
@@ -329,7 +370,7 @@ class GoogleAuthManager(
                 if (isTerminalOAuthError) {
                     val updated = withContext(ioDispatcher) {
                         synchronized(stateLock) {
-                            if (authEpoch.get() == startEpoch) {
+                            if (authEpoch.get() == startEpoch && !accountSwitchInProgress) {
                                 val current = loadOrCacheStateLocked()
                                 if (current != null) {
                                     val copy = AuthState.jsonDeserialize(current.jsonSerializeString())
@@ -350,7 +391,7 @@ class GoogleAuthManager(
                     }
                 }
                 throw AuthExpiredException(
-                    ex.errorDescription ?: "Sesi login kedaluwarsa, silakan login ulang via Opera."
+                    ex.errorDescription ?: "Sesi login kedaluwarsa, silakan login ulang di Pengaturan."
                 )
             } catch (ex: IOException) {
                 throw ex
@@ -358,7 +399,7 @@ class GoogleAuthManager(
                 throw ex
             } catch (ex: Exception) {
                 throw AuthExpiredException(
-                    ex.message ?: "Sesi login kedaluwarsa, silakan login ulang via Opera."
+                    ex.message ?: "Sesi login kedaluwarsa, silakan login ulang di Pengaturan."
                 )
             }
         }
@@ -424,7 +465,9 @@ class GoogleAuthManager(
             }
         }
 
-    fun isSignedIn(): Boolean = loadOrCacheState()?.isAuthorized == true
+    fun isSignedIn(): Boolean = synchronized(stateLock) {
+        !accountSwitchInProgress && loadOrCacheStateLocked()?.isAuthorized == true
+    }
 
     suspend fun clearLocalAuthForSignOut(): String? = withContext(NonCancellable + ioDispatcher) {
         val token = synchronized(stateLock) {
@@ -453,15 +496,18 @@ class GoogleAuthManager(
         }
     }
 
-    suspend fun revokeAndSignOut() {
+    internal suspend fun revokeAndSignOut() {
         val tokenToRevoke = clearLocalAuthForSignOut()
         revokeTokenBestEffort(tokenToRevoke)
     }
 
     fun dispose() {
-        synchronized(serviceLock) {
-            activeAuthService?.dispose()
-            activeAuthService = null
+        authIntentGeneration.incrementAndGet()
+        val toDispose = synchronized(serviceLock) {
+            activeAuthService.also { activeAuthService = null }
+        }
+        if (toDispose != null) {
+            runCatching { toDispose.dispose() }
         }
     }
 

@@ -510,4 +510,118 @@ class GoogleAuthManagerTest {
         assertTrue(manager.authSession.value.isSignedIn)
         manager.dispose()
     }
+
+    @Test
+    fun accountSwitchHidesSignedInDuringWipeIncrementsEpochOnPublishAndRevokesNewTokenOnFailure() = runTest {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val serviceConfig = AuthorizationServiceConfiguration(
+            Uri.parse("$baseUrl/auth"),
+            Uri.parse("$baseUrl/token")
+        )
+        val authReq = AuthorizationRequest.Builder(
+            serviceConfig,
+            "123-abc.apps.googleusercontent.com",
+            ResponseTypeValues.CODE,
+            Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect")
+        ).build()
+        val authResp = AuthorizationResponse.Builder(authReq).setAuthorizationCode("code-switch").build()
+        val idToken = buildTestIdToken(
+            sub = "sub-account-b",
+            email = "b@example.com",
+            aud = "123-abc.apps.googleusercontent.com",
+            nonce = authReq.nonce
+        )
+
+        // Case 1: Successful account switch blocks isSignedIn during wipe and increments epoch BOTH before and after publish.
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "application/json")
+                .setBody("""{"access_token":"b-at","refresh_token":"b-rt","token_type":"Bearer","expires_in":3600,"id_token":"$idToken"}""")
+        )
+        val store = seedSignedInStore(baseUrl)
+        store.saveAccountSub("sub-account-a")
+        val manager = GoogleAuthManager(
+            context = context,
+            authStore = store,
+            httpClient = OkHttpClient(),
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+        val initialEpoch = manager.currentEpoch()
+        var signedInDuringWipe: Boolean? = null
+        var epochDuringWipe: Long = -1L
+
+        val ok = manager.handleAuthResponse(authResp.toIntent()) {
+            signedInDuringWipe = manager.isSignedIn()
+            epochDuringWipe = manager.currentEpoch()
+            true
+        }
+
+        assertTrue(ok.isSuccess)
+        assertEquals(false, signedInDuringWipe)
+        assertTrue("Epoch must advance before wipe", epochDuringWipe > initialEpoch)
+        assertTrue("Epoch must advance again on Account B publish", manager.currentEpoch() > epochDuringWipe)
+        assertTrue(manager.isSignedIn())
+
+        // Case 2: Failed wipe revokes newly exchanged Account B refresh token and leaves Account B unpublished.
+        val authReq2 = AuthorizationRequest.Builder(
+            serviceConfig,
+            "123-abc.apps.googleusercontent.com",
+            ResponseTypeValues.CODE,
+            Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect")
+        ).build()
+        val authResp2 = AuthorizationResponse.Builder(authReq2).setAuthorizationCode("code-fail").build()
+        val idTokenC = buildTestIdToken(
+            sub = "sub-account-c",
+            email = "c@example.com",
+            aud = "123-abc.apps.googleusercontent.com",
+            nonce = authReq2.nonce
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "application/json")
+                .setBody("""{"access_token":"c-at","refresh_token":"c-rt-to-revoke","token_type":"Bearer","expires_in":3600,"id_token":"$idTokenC"}""")
+        )
+        server.enqueue(MockResponse().setResponseCode(200)) // revoke endpoint
+
+        val failResult = manager.handleAuthResponse(authResp2.toIntent()) { false }
+        assertTrue(failResult.isFailure)
+        assertEquals("sub-account-b", store.loadAccountSub())
+        server.takeRequest() // token exchange 1
+        server.takeRequest() // token exchange 2
+        val revokeReq = server.takeRequest()
+        assertEquals("/revoke", revokeReq.path)
+        assertTrue(revokeReq.body.readUtf8().contains("token=c-rt-to-revoke"))
+        manager.dispose()
+    }
+
+    @Test
+    fun authExpiryErrorMessageDoesNotDirectUserToBlockedOperaBrowser() = runTest {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(400)
+                .addHeader("Content-Type", "application/json")
+                .setBody("""{"error":"invalid_grant"}""")
+        )
+        val store = seedSignedInStore(baseUrl)
+        val manager = GoogleAuthManager(
+            context = context,
+            authStore = store,
+            httpClient = OkHttpClient(),
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+        val err = try {
+            manager.withFreshAccessToken { throw AuthExpiredException("HTTP 401") }
+            null
+        } catch (ex: AuthExpiredException) {
+            ex
+        }
+        assertTrue(err != null)
+        assertFalse(err!!.message.orEmpty().contains("Opera", ignoreCase = true))
+        manager.dispose()
+    }
 }

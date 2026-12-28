@@ -27,12 +27,15 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -68,6 +71,10 @@ data class SettingsUiState(
     val updateState: AppUpdateState = AppUpdateState.Idle
 )
 
+sealed interface SettingsEvent {
+    data class LaunchInstallIntent(val intent: Intent) : SettingsEvent
+}
+
 class SettingsViewModel(
     private val appContext: Context,
     private val authManager: GoogleAuthManager,
@@ -80,6 +87,15 @@ class SettingsViewModel(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val verifyDownloadedApk: (File) -> Unit = { apkFile ->
         ApkInstallerHelper.verifyDownloadedApk(appContext, apkFile)
+    },
+    private val canRequestPackageInstalls: () -> Boolean = {
+        ApkInstallerHelper.canRequestPackageInstalls(appContext)
+    },
+    private val createUnknownSourcesIntent: () -> Intent = {
+        ApkInstallerHelper.createUnknownSourcesSettingsIntent(appContext)
+    },
+    private val createApkInstallIntent: (File) -> Intent = { apkFile ->
+        ApkInstallerHelper.createInstallIntent(appContext, apkFile)
     }
 ) : ViewModel() {
 
@@ -87,6 +103,9 @@ class SettingsViewModel(
         SettingsUiState(syncSettings = prefsStore.currentSettings())
     )
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
+
+    private val _events = Channel<SettingsEvent>(Channel.BUFFERED)
+    val events: Flow<SettingsEvent> = _events.receiveAsFlow()
 
     @Volatile
     private var downloadJob: Job? = null
@@ -171,7 +190,9 @@ class SettingsViewModel(
                         }
                         val currentSettings = prefsStore.currentSettings()
                         if (currentSettings.autoBackupEnabled) {
-                            AutoBackupScheduler.syncSchedule(appContext, currentSettings)
+                            withContext(ioDispatcher) {
+                                AutoBackupScheduler.syncSchedule(appContext, currentSettings)
+                            }
                         }
                         val displayAccount = outcome.email
                             ?: appContext.getString(R.string.settings_status_login_connected_fallback)
@@ -214,7 +235,10 @@ class SettingsViewModel(
 
     fun setAutoBackupEnabled(enabled: Boolean) {
         prefsStore.setAutoBackupEnabled(enabled)
-        AutoBackupScheduler.syncSchedule(appContext, prefsStore.currentSettings())
+        val settings = prefsStore.currentSettings()
+        viewModelScope.launch(ioDispatcher) {
+            AutoBackupScheduler.syncSchedule(appContext, settings)
+        }
         _uiState.update {
             it.copy(
                 statusMessage = appContext.getString(
@@ -227,17 +251,26 @@ class SettingsViewModel(
 
     fun setWifiOnly(wifiOnly: Boolean) {
         prefsStore.setWifiOnly(wifiOnly)
-        AutoBackupScheduler.syncSchedule(appContext, prefsStore.currentSettings())
+        val settings = prefsStore.currentSettings()
+        viewModelScope.launch(ioDispatcher) {
+            AutoBackupScheduler.syncSchedule(appContext, settings)
+        }
     }
 
     fun setRequireCharging(requireCharging: Boolean) {
         prefsStore.setRequireCharging(requireCharging)
-        AutoBackupScheduler.syncSchedule(appContext, prefsStore.currentSettings())
+        val settings = prefsStore.currentSettings()
+        viewModelScope.launch(ioDispatcher) {
+            AutoBackupScheduler.syncSchedule(appContext, settings)
+        }
     }
 
     fun setIntervalHours(hours: Long) {
         prefsStore.setIntervalHours(hours)
-        AutoBackupScheduler.syncSchedule(appContext, prefsStore.currentSettings())
+        val settings = prefsStore.currentSettings()
+        viewModelScope.launch(ioDispatcher) {
+            AutoBackupScheduler.syncSchedule(appContext, settings)
+        }
     }
 
     fun setMonitorAllFolders(monitorAll: Boolean) {
@@ -250,11 +283,14 @@ class SettingsViewModel(
 
     fun runAutoBackupNow() {
         val current = prefsStore.currentSettings()
-        AutoBackupScheduler.enqueueImmediate(
-            context = appContext,
-            settings = current,
-            isSyncActive = progressBus.isSyncActive()
-        )
+        val syncActive = progressBus.isSyncActive()
+        viewModelScope.launch(ioDispatcher) {
+            AutoBackupScheduler.enqueueImmediate(
+                context = appContext,
+                settings = current,
+                isSyncActive = syncActive
+            )
+        }
         _uiState.update {
             it.copy(
                 statusMessage = appContext.getString(
@@ -407,6 +443,28 @@ class SettingsViewModel(
     fun dismissUpdateDialog() {
         if (_uiState.value.updateState is AppUpdateState.Downloading) return
         _uiState.update { it.copy(updateState = AppUpdateState.Idle) }
+    }
+
+    fun requestInstallUpdate(apkFile: File) {
+        viewModelScope.launch {
+            if (!canRequestPackageInstalls()) {
+                notifyInstallPermissionNeeded()
+                _events.send(SettingsEvent.LaunchInstallIntent(createUnknownSourcesIntent()))
+                return@launch
+            }
+            try {
+                val installIntent = withContext(ioDispatcher) {
+                    createApkInstallIntent(apkFile)
+                }
+                _events.send(SettingsEvent.LaunchInstallIntent(installIntent))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                val msg = (err as? SecurityException)?.message?.takeIf { it.isNotBlank() }
+                    ?: appContext.getString(R.string.settings_update_install_error)
+                notifyInstallError(msg)
+            }
+        }
     }
 
     fun notifyInstallPermissionNeeded() {

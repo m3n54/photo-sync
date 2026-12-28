@@ -1,6 +1,6 @@
 package com.m3n54.photosync.ui.gallery
 
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -52,10 +52,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,6 +81,7 @@ import com.m3n54.photosync.data.media.LocalMediaItem
 import com.m3n54.photosync.domain.SyncProgress
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 private data class FreeUpDialogState(
@@ -112,12 +113,8 @@ fun GalleryScreen(
 ) {
     var pendingFreeUpDialog by remember { mutableStateOf<FreeUpDialogState?>(null) }
     var showGridMenu by remember { mutableStateOf(false) }
-    var pinchPreviewTarget by remember { mutableFloatStateOf(1f) }
-    val pinchPreviewScale by animateFloatAsState(
-        targetValue = pinchPreviewTarget,
-        animationSpec = tween(durationMillis = 120),
-        label = "grid_pinch_preview_scale"
-    )
+    val pinchPreviewScale = remember { Animatable(1f) }
+    val gestureScope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
     var previousColumns by remember { mutableIntStateOf(uiState.gridColumns) }
     val tileMetrics = remember(uiState.gridColumns) {
@@ -282,6 +279,19 @@ fun GalleryScreen(
                 onOpenSettings = onOpenSettings
             )
 
+            val gridItems = remember(uiState.gridItems, uiState.groupedSections) {
+                if (uiState.gridItems.isNotEmpty() || uiState.groupedSections.isEmpty()) {
+                    uiState.gridItems
+                } else {
+                    buildList {
+                        uiState.groupedSections.forEach { section ->
+                            add(GalleryGridItem.DateHeader(section.dateLabel))
+                            section.items.forEach { add(GalleryGridItem.MediaTile(it)) }
+                        }
+                    }
+                }
+            }
+
             LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Fixed(uiState.gridColumns),
@@ -296,44 +306,64 @@ fun GalleryScreen(
                             onSetGridColumns(nextCols)
                         },
                         onPreviewScaleChanged = { scale ->
-                            pinchPreviewTarget = scale
+                            gestureScope.launch {
+                                if (scale == 1f) {
+                                    pinchPreviewScale.animateTo(1f, animationSpec = tween(durationMillis = 120))
+                                } else {
+                                    pinchPreviewScale.snapTo(scale)
+                                }
+                            }
                         }
                     )
                     .clipToBounds()
                     .graphicsLayer {
-                        scaleX = pinchPreviewScale
-                        scaleY = pinchPreviewScale
+                        val s = pinchPreviewScale.value
+                        scaleX = s
+                        scaleY = s
                     }
             ) {
-                uiState.groupedSections.forEach { section ->
-                    item(
-                        key = "header_${section.dateLabel}",
-                        contentType = "date_header",
-                        span = { GridItemSpan(maxLineSpan) }
-                    ) {
-                        Text(
-                            text = section.dateLabel,
+                items(
+                    items = gridItems,
+                    key = { gridItem ->
+                        when (gridItem) {
+                            is GalleryGridItem.DateHeader -> "header_${gridItem.dateLabel}"
+                            is GalleryGridItem.MediaTile -> gridItem.entry.media.mediaStoreId
+                        }
+                    },
+                    contentType = { gridItem ->
+                        when (gridItem) {
+                            is GalleryGridItem.DateHeader -> "date_header"
+                            is GalleryGridItem.MediaTile -> "media_tile"
+                        }
+                    },
+                    span = { gridItem ->
+                        when (gridItem) {
+                            is GalleryGridItem.DateHeader -> GridItemSpan(maxLineSpan)
+                            is GalleryGridItem.MediaTile -> GridItemSpan(1)
+                        }
+                    }
+                ) { gridItem ->
+                    when (gridItem) {
+                        is GalleryGridItem.DateHeader -> Text(
+                            text = gridItem.dateLabel,
                             style = MaterialTheme.typography.labelLarge,
                             modifier = Modifier.animateItem().padding(horizontal = 8.dp, vertical = 8.dp)
                         )
-                    }
-                    items(
-                        items = section.items,
-                        key = { it.media.mediaStoreId },
-                        contentType = { "media_tile" }
-                    ) { entry ->
-                        val isSelected = entry.media.mediaStoreId in uiState.selectedIds
-                        MediaGridTile(
-                            entry = entry,
-                            isSelected = isSelected,
-                            metrics = tileMetrics,
-                            modifier = Modifier.animateItem(),
-                            onClick = {
-                                if (hasSelection) onToggleSelect(entry.media.mediaStoreId)
-                                else onOpenViewer(entry.media)
-                            },
-                            onLongClick = { onToggleSelect(entry.media.mediaStoreId) }
-                        )
+                        is GalleryGridItem.MediaTile -> {
+                            val entry = gridItem.entry
+                            val isSelected = entry.media.mediaStoreId in uiState.selectedIds
+                            MediaGridTile(
+                                entry = entry,
+                                isSelected = isSelected,
+                                metrics = tileMetrics,
+                                modifier = Modifier.animateItem(),
+                                onClick = {
+                                    if (hasSelection) onToggleSelect(entry.media.mediaStoreId)
+                                    else onOpenViewer(entry.media)
+                                },
+                                onLongClick = { onToggleSelect(entry.media.mediaStoreId) }
+                            )
+                        }
                     }
                 }
             }
@@ -509,7 +539,7 @@ private fun GallerySyncHeaderAndActions(
             Spacer(Modifier.width(6.dp))
             Text(
                 if (isSignedIn) stringResource(R.string.action_backup_count, pendingIds.size)
-                else stringResource(R.string.action_login_opera_first)
+                else stringResource(R.string.action_login_first)
             )
         }
 

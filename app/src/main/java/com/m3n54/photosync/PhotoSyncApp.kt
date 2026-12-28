@@ -36,6 +36,10 @@ class PhotoSyncApp : Application(), ImageLoaderFactory, Configuration.Provider, 
     override fun onCreate() {
         super.onCreate()
         BackupNotificationHelper.createChannel(this)
+        // Warm up SharedPreferences on IO in parallel with Activity launch.
+        appScope.launch {
+            runCatching { container.warmPreferences() }
+        }
         appScope.launch {
             runCatching {
                 container.authManager.refreshSession()
@@ -50,16 +54,28 @@ class PhotoSyncApp : Application(), ImageLoaderFactory, Configuration.Provider, 
                 )
             }
             runCatching {
-                if (!container.progressBus.isSyncActive()) {
-                    container.syncRunCoordinator.recoverStaleUploadingRows()
+                val gen = container.progressBus.tryAcquireGeneration()
+                if (gen != null) {
+                    try {
+                        container.syncRunCoordinator.recoverStaleUploadingRows()
+                    } finally {
+                        container.progressBus.releaseIfGeneration(gen)
+                    }
                 }
             }
             runCatching {
-                val settings = container.prefsStore.currentSettings()
+                val settings = container.currentSyncSettings()
                 if (settings.autoBackupEnabled) {
                     AutoBackupScheduler.syncSchedule(this@PhotoSyncApp, settings)
                 }
             }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            container.trimMediaCacheIfUnused()
         }
     }
 

@@ -40,7 +40,7 @@ class DefaultBackupServiceRunner(
         onBeforeCoordinator: () -> Unit,
         onRunningProgress: () -> Unit
     ): Boolean {
-        accountDataCleaner.awaitStartupClean()
+        accountDataCleaner.awaitStartupClean(heldBusGeneration = acquiredGeneration)
         val expectedEpoch = authManager.currentEpoch()
         val selectedMedia = mediaRepo.loadMediaByIds(targetIds)
         if (authManager.currentEpoch() != expectedEpoch ||

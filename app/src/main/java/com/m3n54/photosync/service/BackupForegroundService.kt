@@ -9,7 +9,6 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
-import androidx.work.WorkManager
 import com.m3n54.photosync.R
 import com.m3n54.photosync.data.media.MediaPermissionsHelper
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -62,7 +61,7 @@ class BackupForegroundService : Service() {
             val requestId = intent?.getLongExtra(EXTRA_REQUEST_ID, -1L) ?: -1L
             val targetIds = if (requestId >= 0L) pendingRequests.remove(requestId).orEmpty() else emptySet()
 
-            if (activeJob.get()?.isActive == true) {
+            if (activeJob.get()?.let { !it.isCompleted } == true) {
                 // Do not disturb active sync notification or call stopSelf(latestStartId)
                 return START_NOT_STICKY
             }
@@ -261,14 +260,17 @@ class BackupForegroundService : Service() {
             runCatching { context.startService(intent) }
         }
 
+        private val backgroundStopScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
         fun stopActiveUserBackup(context: Context) {
             val appContext = context.applicationContext
             val bus = (appContext as? BackupServiceHost)?.backupProgressBus()
             val wasActive = bus?.isSyncActive() == true
             bus?.requestStop()
-            runCatching {
-                WorkManager.getInstance(appContext)
-                    .cancelUniqueWork(AutoBackupScheduler.ONE_TIME_WORK_NAME)
+            backgroundStopScope.launch {
+                runCatching {
+                    AutoBackupScheduler.cancelOneTime(appContext)
+                }
             }
             if (!wasActive) {
                 BackupNotificationHelper.cancelNotification(appContext)

@@ -99,6 +99,9 @@ class MediaStoreRepository(
             val takenCol = cursor.getColumnIndex("datetaken")
             val modCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
 
+            val bucketPool = HashMap<String, String>()
+            val mimePool = HashMap<String, String>()
+
             while (cursor.moveToNext()) {
                 coroutineContext.ensureActive()
                 val id = cursor.getLong(idCol)
@@ -108,14 +111,18 @@ class MediaStoreRepository(
                 val dateMod = cursor.getLong(modCol)
                 val dateTaken = if (takenCol >= 0) cursor.getLong(takenCol) else 0L
                 val effectiveDate = if (dateTaken > 0L) dateTaken else dateMod * 1000L
+                val rawBucket = cursor.getString(bucketCol)?.takeIf { it.isNotBlank() } ?: "Other"
+                val bucket = bucketPool.getOrPut(rawBucket) { rawBucket }
+                val rawMime = cursor.getString(mimeCol)?.takeIf { it.isNotBlank() } ?: defaultMime
+                val mime = mimePool.getOrPut(rawMime) { rawMime }
 
                 results.add(
                     LocalMediaItem(
                         mediaStoreId = id,
                         contentUri = ContentUris.withAppendedId(collection, id),
                         displayName = cursor.getString(nameCol)?.takeIf { it.isNotBlank() } ?: "media_$id",
-                        bucketName = cursor.getString(bucketCol)?.takeIf { it.isNotBlank() } ?: "Other",
-                        mimeType = cursor.getString(mimeCol)?.takeIf { it.isNotBlank() } ?: defaultMime,
+                        bucketName = bucket,
+                        mimeType = mime,
                         sizeBytes = size,
                         dateTakenMillis = effectiveDate,
                         dateModifiedSec = dateMod,

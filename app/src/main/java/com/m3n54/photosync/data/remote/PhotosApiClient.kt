@@ -131,6 +131,11 @@ class PhotosApiClient(
                     if (resp.code == 308) {
                         val received = resp.header("X-Goog-Upload-Size-Received")?.toLongOrNull()
                         ChunkResponse.Incomplete(received)
+                    } else if (resp.code == 404 || resp.code == 410) {
+                        throw UploadSessionExpiredException(
+                            resp.code,
+                            "Upload session expired (HTTP ${resp.code})"
+                        )
                     } else {
                         ensureSuccess(resp, "Upload bytes")
                         val uploadStatus = resp.header("X-Goog-Upload-Status")?.trim()?.lowercase(Locale.ROOT)
@@ -138,13 +143,19 @@ class PhotosApiClient(
                         val token = resp.body?.string()?.trim()?.takeIf { it.isNotBlank() }
                         when (uploadStatus) {
                             "cancelled" -> {
-                                throw TransientApiException(410, "Upload session cancelled or expired")
+                                throw UploadSessionExpiredException(410, "Upload session cancelled or expired")
                             }
                             "active" -> {
                                 val nextReceived = receivedHeader ?: if (isFinal) null else (offset + partLength)
                                 ChunkResponse.Incomplete(nextReceived)
                             }
                             "final" -> {
+                                if (!isFinal) {
+                                    throw UploadSessionExpiredException(
+                                        503,
+                                        "Upload finalized prematurely before all bytes were sent ($offset+$partLength < $actualSize)"
+                                    )
+                                }
                                 ChunkResponse.Finalized(
                                     token ?: throw TransientApiException(503, "Upload finalized without token")
                                 )
@@ -161,6 +172,8 @@ class PhotosApiClient(
                         }
                     }
                 }
+            } catch (ex: UploadSessionExpiredException) {
+                throw ex
             } catch (ex: Exception) {
                 uploadContext.ensureActive()
                 if (ex !is TransientApiException && ex !is IOException) throw ex
@@ -168,6 +181,12 @@ class PhotosApiClient(
                 if (attemptsOnSession >= MAX_SESSION_QUERY_RETRIES) throw ex
                 when (val queried = queryUploadStatus(accessToken, session.uploadUrl, actualSize)) {
                     is QueryStatusResult.Finalized -> {
+                        if (!isFinal) {
+                            throw UploadSessionExpiredException(
+                                503,
+                                "Upload session finalized prematurely before final chunk"
+                            )
+                        }
                         return@withContext finalizeUploadResult(queried.token)
                     }
                     is QueryStatusResult.Active -> {
@@ -193,6 +212,12 @@ class PhotosApiClient(
                         outcome.receivedBytes != null -> outcome.receivedBytes.coerceIn(0L, actualSize)
                         else -> when (val queried = queryUploadStatus(accessToken, session.uploadUrl, actualSize)) {
                             is QueryStatusResult.Finalized -> {
+                                if (!isFinal) {
+                                    throw UploadSessionExpiredException(
+                                        503,
+                                        "Upload session finalized prematurely before final chunk"
+                                    )
+                                }
                                 return@withContext finalizeUploadResult(queried.token)
                             }
                             is QueryStatusResult.Active -> queried.receivedBytes
@@ -228,6 +253,11 @@ class PhotosApiClient(
 
         throw IllegalStateException("Upload selesai tanpa menerima uploadToken")
     }
+
+    private class UploadSessionExpiredException(
+        statusCode: Int,
+        message: String
+    ) : TransientApiException(statusCode, message)
 
     private sealed interface ChunkResponse {
         data class Finalized(val token: String) : ChunkResponse
@@ -282,6 +312,12 @@ class PhotosApiClient(
             .build()
 
         return apiHttpClient.newCall(queryReq).awaitResponse().use { resp ->
+            if (resp.code == 404 || resp.code == 410) {
+                throw UploadSessionExpiredException(
+                    resp.code,
+                    "Upload session expired during status query (HTTP ${resp.code})"
+                )
+            }
             ensureSuccess(resp, "Query resumable upload")
             val status = resp.header("X-Goog-Upload-Status")?.trim()?.lowercase(Locale.ROOT)
             when (status) {
@@ -291,7 +327,7 @@ class PhotosApiClient(
                     QueryStatusResult.Finalized(token)
                 }
                 "cancelled" -> {
-                    throw TransientApiException(410, "Upload session cancelled or expired")
+                    throw UploadSessionExpiredException(410, "Upload session cancelled or expired")
                 }
                 else -> {
                     val received = resp.header("X-Goog-Upload-Size-Received")?.toLongOrNull() ?: 0L

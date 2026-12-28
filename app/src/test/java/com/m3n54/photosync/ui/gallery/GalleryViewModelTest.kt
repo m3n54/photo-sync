@@ -433,4 +433,60 @@ class GalleryViewModelTest {
             db.close()
         }
     }
+
+    @Test
+    fun reconcileOrphanedPendingDeleteUnwedgesRestoredStateAndMarksRemovedItems() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val removedItem = sampleItem(31L, "Camera", 1024L)
+        registerFakeMediaProvider { emptyList() }
+        val db = buildInMemoryDb(app)
+        val mediaRepo = MediaStoreRepository(app.contentResolver, ioDispatcher = testDispatcher)
+        val cacheRepo = MediaCacheRepository(mediaRepo)
+        val savedState = SavedStateHandle(
+            mapOf(GalleryViewModel.KEY_PENDING_DELETE_IDS to longArrayOf(31L))
+        )
+        val vm = GalleryViewModel(
+            savedStateHandle = savedState,
+            syncItemDao = db.syncItemDao(),
+            mediaCacheRepo = cacheRepo,
+            mediaRepo = mediaRepo,
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            contentResolver = app.contentResolver,
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher
+        )
+        try {
+            db.syncItemDao().upsert(
+                SyncedItemEntity(31L, removedItem.fingerprint, "Camera", "image/jpeg", 1024L, SyncStatus.SYNCED, "g31", "a1", null, 1L, "sha-31")
+            )
+            assertEquals(listOf(31L), vm.pendingDeleteIds)
+
+            vm.reconcileOrphanedPendingDelete()
+
+            assertTrue(vm.pendingDeleteIds.isEmpty())
+            val rows = db.syncItemDao().observeAll().first { list ->
+                list.any { it.mediaStoreId == 31L && it.status == SyncStatus.LOCAL_DELETED }
+            }
+            assertEquals(SyncStatus.LOCAL_DELETED, rows.single { it.mediaStoreId == 31L }.status)
+        } finally {
+            vm.viewModelScope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun mergeRecordsBuildsFlattenedGridItemsMatchingGroupedSections() {
+        val item1 = sampleItem(1L, "Camera", 1000L)
+        val item2 = sampleItem(2L, "Screenshots", 2000L)
+        val state = GalleryStateMapper.merge(
+            media = listOf(item1, item2),
+            records = emptyList(),
+            selectedBucket = "Camera"
+        )
+        assertEquals(listOf(1L), state.items.map { it.media.mediaStoreId })
+        assertEquals(2, state.gridItems.size)
+        assertTrue(state.gridItems[0] is GalleryGridItem.DateHeader)
+        assertTrue(state.gridItems[1] is GalleryGridItem.MediaTile)
+        assertEquals(1L, (state.gridItems[1] as GalleryGridItem.MediaTile).entry.media.mediaStoreId)
+    }
 }

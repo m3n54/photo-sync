@@ -4,7 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import java.io.IOException
 
-class TransientApiException(val statusCode: Int, message: String) : Exception(message)
+open class TransientApiException(val statusCode: Int, message: String) : Exception(message)
 
 class RetryPolicy(
     private val maxAttempts: Int = 3,

@@ -23,20 +23,18 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.m3n54.photosync.data.media.MediaPermissionsHelper
-import com.m3n54.photosync.data.update.ApkInstallerHelper
 import com.m3n54.photosync.ui.gallery.FreeUpEvent
 import com.m3n54.photosync.ui.gallery.GalleryScreen
 import com.m3n54.photosync.ui.gallery.GalleryViewModel
 import com.m3n54.photosync.ui.navigation.GalleryRoute
 import com.m3n54.photosync.ui.navigation.SettingsRoute
 import com.m3n54.photosync.ui.navigation.ViewerRoute
+import com.m3n54.photosync.ui.settings.SettingsEvent
 import com.m3n54.photosync.ui.settings.SettingsScreen
 import com.m3n54.photosync.ui.settings.SettingsViewModel
 import com.m3n54.photosync.ui.theme.PhotoSyncTheme
 import com.m3n54.photosync.ui.viewer.MediaViewerScreen
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -114,6 +112,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                    galleryVm.reconcileOrphanedPendingDelete()
                     val granted = MediaPermissionsHelper.hasMediaPermissions(this@MainActivity)
                     hasMediaPermission = granted
                     galleryVm.setPartialAccess(MediaPermissionsHelper.hasPartialMediaPermission(this@MainActivity))
@@ -184,6 +183,18 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
+                        LaunchedEffect(settingsVm) {
+                            settingsVm.events.collect { event ->
+                                when (event) {
+                                    is SettingsEvent.LaunchInstallIntent -> {
+                                        runCatching { startActivity(event.intent) }.onFailure {
+                                            settingsVm.notifyInstallError(getString(R.string.settings_update_install_error))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
                             settingsVm.refreshSession()
                         }
@@ -191,7 +202,7 @@ class MainActivity : ComponentActivity() {
                         SettingsScreen(
                             uiState = settingsState,
                             onBack = { navController.popBackStack() },
-                            onLoginViaOpera = {
+                            onLoginClick = {
                                 coroutineScope.launch {
                                     settingsVm.createAuthIntent()
                                         .onSuccess { authIntent ->
@@ -226,32 +237,7 @@ class MainActivity : ComponentActivity() {
                             onCheckForUpdates = settingsVm::checkForUpdates,
                             onDownloadUpdate = settingsVm::downloadUpdate,
                             onCancelDownload = settingsVm::cancelDownload,
-                            onInstallUpdate = { apkFile ->
-                                if (!ApkInstallerHelper.canRequestPackageInstalls(this@MainActivity)) {
-                                    settingsVm.notifyInstallPermissionNeeded()
-                                    runCatching {
-                                        startActivity(ApkInstallerHelper.createUnknownSourcesSettingsIntent(this@MainActivity))
-                                    }.onFailure {
-                                        settingsVm.notifyInstallError(getString(R.string.settings_update_install_error))
-                                    }
-                                } else {
-                                    coroutineScope.launch {
-                                        runCatching {
-                                            withContext(Dispatchers.IO) {
-                                                ApkInstallerHelper.createInstallIntent(this@MainActivity, apkFile)
-                                            }
-                                        }.onSuccess { installIntent ->
-                                            runCatching { startActivity(installIntent) }.onFailure {
-                                                settingsVm.notifyInstallError(getString(R.string.settings_update_install_error))
-                                            }
-                                        }.onFailure { err ->
-                                            val msg = (err as? SecurityException)?.message?.takeIf { it.isNotBlank() }
-                                                ?: getString(R.string.settings_update_install_error)
-                                            settingsVm.notifyInstallError(msg)
-                                        }
-                                    }
-                                }
-                            },
+                            onInstallUpdate = settingsVm::requestInstallUpdate,
                             onDismissUpdateDialog = settingsVm::dismissUpdateDialog
                         )
                     }

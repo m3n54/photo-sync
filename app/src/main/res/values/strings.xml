@@ -14,7 +14,7 @@
     <string name="action_backup_count">Backup (%1$d)</string>
     <string name="action_stop_backup">Hentikan</string>
     <string name="action_free_up_count">Free up (%1$d)</string>
-    <string name="action_login_opera_first">Login Akun Dulu</string>
+    <string name="action_login_first">Login Akun Dulu</string>
 
     <string name="permission_gallery_prompt">Izinkan akses galeri foto &amp; video untuk mulai mem-backup.</string>
     <string name="permission_grant_gallery">Berikan Izin Galeri</string>
@@ -54,7 +54,7 @@
     <string name="viewer_login_first">Login Dulu</string>
 
     <string name="settings_title">Pengaturan &amp; Akun</string>
-    <string name="settings_account_title">Akun Google Pribadi (5 TB)</string>
+    <string name="settings_account_title">Akun Google Pribadi</string>
     <string name="settings_account_connected">Terhubung: %1$s</string>
     <string name="settings_account_active_fallback">Akun aktif</string>
     <string name="settings_account_not_signed_in">Belum login (OAuth akan dibuka lewat browser non-Chrome tepercaya)</string>
@@ -87,7 +87,7 @@
     <string name="settings_redirect_scheme_label">Redirect scheme manifest: %1$s</string>
     <string name="settings_client_id_invalid_warning">GOOGLE_CLIENT_ID belum diisi atau formatnya tidak valid saat APK di-build. Isi di local.properties lalu rebuild APK.</string>
 
-    <string name="settings_autobackup_title">Auto-Backup (Opsi B)</string>
+    <string name="settings_autobackup_title">Auto-Backup Terjadwal</string>
     <string name="settings_autobackup_subtitle">Sinkronisasi otomatis di latar belakang via WorkManager</string>
     <string name="settings_wifi_only">Hanya via Wi-Fi</string>
     <string name="settings_charging_only">Hanya saat mengisi daya</string>
