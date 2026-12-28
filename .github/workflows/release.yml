@@ -125,9 +125,9 @@ jobs:
             exit 1
           fi
 
-          ACTUAL_CERT_SHA256="$(echo "$CERT_OUT" | grep -E 'Signer #1 certificate SHA-256 digest:' | awk '{print tolower($NF)}')"
+          ACTUAL_CERT_SHA256="$(printf '%s\n' "$CERT_OUT" | awk '/^(Signer #1|V[0-9.]+ Signer:) certificate SHA-256 digest:/ { print tolower($NF); exit }')"
           if [[ -z "$ACTUAL_CERT_SHA256" ]]; then
-            echo "Unable to parse Signer #1 SHA-256 digest from apksigner output" >&2
+            echo "Unable to parse signer certificate SHA-256 digest from apksigner output" >&2
             exit 1
           fi
           if [[ -n "${EXPECTED_RELEASE_CERT_SHA256//[[:space:]]/}" ]]; then
