@@ -63,8 +63,9 @@ jobs:
           RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          EXPECTED_RELEASE_CERT_SHA256: ${{ secrets.EXPECTED_RELEASE_CERT_SHA256 }}
         run: |
-          for name in GOOGLE_CLIENT_ID RELEASE_KEYSTORE_BASE64 RELEASE_KEYSTORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD; do
+          for name in GOOGLE_CLIENT_ID RELEASE_KEYSTORE_BASE64 RELEASE_KEYSTORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD EXPECTED_RELEASE_CERT_SHA256; do
             val="${!name}"
             if [[ -z "${val//[[:space:]]/}" ]]; then
               echo "Missing or blank required GitHub secret: $name" >&2
@@ -73,6 +74,11 @@ jobs:
           done
           if [[ ! "$GOOGLE_CLIENT_ID" =~ ^[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$ ]]; then
             echo "Invalid GOOGLE_CLIENT_ID format" >&2
+            exit 1
+          fi
+          EXPECTED_CERT_NORM="$(printf '%s' "$EXPECTED_RELEASE_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "$EXPECTED_CERT_NORM" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Invalid EXPECTED_RELEASE_CERT_SHA256 format (expected 64 hex chars)" >&2
             exit 1
           fi
 
@@ -139,16 +145,18 @@ jobs:
           fi
 
           AAPT2="$(find "${ANDROID_HOME}/build-tools" -name aapt2 -type f | sort -V | tail -n 1)"
-          if [[ -n "$AAPT2" ]]; then
-            BADGING="$("$AAPT2" dump badging "$APK_PATH")"
-            if ! grep -Fq "package: name='com.m3n54.photosync' versionCode='${{ steps.version.outputs.version_code }}'" <<< "$BADGING"; then
-              echo "Unexpected APK package name or versionCode in badging output" >&2
-              exit 1
-            fi
-            if grep -Fq "application-debuggable" <<< "$BADGING"; then
-              echo "Release APK must not be debuggable!" >&2
-              exit 1
-            fi
+          if [[ -z "$AAPT2" ]]; then
+            echo "aapt2 not found under ANDROID_HOME/build-tools" >&2
+            exit 1
+          fi
+          BADGING="$("$AAPT2" dump badging "$APK_PATH")"
+          if ! grep -Fq "package: name='com.m3n54.photosync' versionCode='${{ steps.version.outputs.version_code }}' versionName='${{ steps.version.outputs.version_name }}'" <<< "$BADGING"; then
+            echo "Unexpected APK package name, versionCode, or versionName in badging output" >&2
+            exit 1
+          fi
+          if grep -Fq "application-debuggable" <<< "$BADGING"; then
+            echo "Release APK must not be debuggable!" >&2
+            exit 1
           fi
 
           mkdir -p release-artifacts
