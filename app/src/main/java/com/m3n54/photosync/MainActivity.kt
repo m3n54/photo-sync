@@ -128,6 +128,7 @@ class MainActivity : ComponentActivity() {
                         GalleryScreen(
                             uiState = galleryState,
                             syncProgressFlow = galleryVm.syncProgress,
+                            albumPickerStateFlow = galleryVm.albumPickerState,
                             isSignedIn = isSignedIn,
                             hasPermission = hasMediaPermission,
                             onRequestPermission = {
@@ -140,8 +141,13 @@ class MainActivity : ComponentActivity() {
                             onToggleSelect = galleryVm::toggleSelection,
                             onClearSelection = galleryVm::clearSelection,
                             onOpenViewer = { item -> navController.navigate(ViewerRoute(item.mediaStoreId)) },
-                            onStartBackup = { ids ->
-                                galleryVm.startBackup(ids, clearCurrentSelection = true)
+                            onRefreshAlbums = galleryVm::refreshAvailableAlbums,
+                            onStartBackup = { ids, albumTarget ->
+                                galleryVm.startBackup(
+                                    ids = ids,
+                                    albumTarget = albumTarget,
+                                    clearCurrentSelection = true
+                                )
                             },
                             onStopBackup = galleryVm::stopBackup,
                             onFreeUpSpace = galleryVm::startFreeUp,
@@ -158,11 +164,15 @@ class MainActivity : ComponentActivity() {
                         MediaViewerScreen(
                             items = galleryState.items,
                             initialMediaId = route.mediaId,
+                            albumPickerStateFlow = galleryVm.albumPickerState,
                             isSignedIn = isSignedIn,
                             isSyncRunning = isSyncRunning,
                             isFreeUpInProgress = galleryState.isFreeUpInProgress,
                             onBack = { navController.popBackStack() },
-                            onBackupSingle = { id -> galleryVm.startBackup(listOf(id)) },
+                            onRefreshAlbums = galleryVm::refreshAvailableAlbums,
+                            onBackupSingle = { id, albumTarget ->
+                                galleryVm.startBackup(listOf(id), albumTarget = albumTarget)
+                            },
                             onRequireSignIn = { navController.navigate(SettingsRoute) },
                             onDeleteSingle = { item -> galleryVm.startFreeUp(listOf(item)) }
                         )

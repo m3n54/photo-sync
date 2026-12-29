@@ -113,8 +113,16 @@ class AppContainer(context: Context) {
                     contentResolver = appContext.contentResolver,
                     progressBus = progressBus,
                     isSignedInSource = authManager.authSession.map { it.isSignedIn },
+                    folderAlbumDao = database.folderAlbumDao(),
+                    fetchRemoteAppAlbums = {
+                        authManager.withFreshAccessToken { token ->
+                            apiClient.listAppAlbums(token)
+                        }
+                    },
                     onRefreshAuthSession = authManager::refreshSession,
-                    onStartBackupAction = { ids -> BackupForegroundService.startBackup(appContext, ids) },
+                    onStartBackupAction = { ids, albumTarget ->
+                        BackupForegroundService.startBackup(appContext, ids, albumTarget)
+                    },
                     onStopBackupAction = { BackupForegroundService.stopActiveUserBackup(appContext) },
                     authEpochProvider = authManager::currentEpoch,
                     onBeforeReadDb = accountDataCleaner::awaitStartupClean

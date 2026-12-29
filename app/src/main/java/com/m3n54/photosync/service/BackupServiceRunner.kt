@@ -3,6 +3,7 @@ package com.m3n54.photosync.service
 import com.m3n54.photosync.auth.GoogleAuthManager
 import com.m3n54.photosync.data.local.SyncItemDao
 import com.m3n54.photosync.data.media.MediaStoreRepository
+import com.m3n54.photosync.domain.BackupAlbumTarget
 import com.m3n54.photosync.domain.DuplicateChecker
 import com.m3n54.photosync.domain.DuplicateIndex
 import kotlinx.coroutines.CoroutineDispatcher
@@ -14,6 +15,7 @@ interface BackupServiceRunner {
     suspend fun execute(
         targetIds: Set<Long>,
         acquiredGeneration: Long,
+        albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder,
         onBeforeCoordinator: () -> Unit,
         onRunningProgress: () -> Unit
     ): Boolean
@@ -37,6 +39,7 @@ class DefaultBackupServiceRunner(
     override suspend fun execute(
         targetIds: Set<Long>,
         acquiredGeneration: Long,
+        albumTarget: BackupAlbumTarget,
         onBeforeCoordinator: () -> Unit,
         onRunningProgress: () -> Unit
     ): Boolean {
@@ -60,6 +63,7 @@ class DefaultBackupServiceRunner(
             queue = queue,
             expectedEpoch = expectedEpoch,
             expectedBusGeneration = acquiredGeneration,
+            albumTarget = albumTarget,
             onProgressUpdate = { progress ->
                 if (progress.isRunning) {
                     onRunningProgress()

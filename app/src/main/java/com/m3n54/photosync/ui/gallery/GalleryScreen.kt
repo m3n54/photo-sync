@@ -78,6 +78,7 @@ import com.m3n54.photosync.R
 import com.m3n54.photosync.data.local.SyncSettings
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.media.LocalMediaItem
+import com.m3n54.photosync.domain.BackupAlbumTarget
 import com.m3n54.photosync.domain.SyncProgress
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -96,6 +97,7 @@ private data class FreeUpDialogState(
 fun GalleryScreen(
     uiState: GalleryUiState,
     syncProgressFlow: StateFlow<SyncProgress> = MutableStateFlow(SyncProgress()),
+    albumPickerStateFlow: StateFlow<AlbumPickerState> = MutableStateFlow(AlbumPickerState()),
     isSignedIn: Boolean,
     hasPermission: Boolean,
     onRequestPermission: () -> Unit,
@@ -104,7 +106,8 @@ fun GalleryScreen(
     onToggleSelect: (Long) -> Unit,
     onClearSelection: () -> Unit,
     onOpenViewer: (LocalMediaItem) -> Unit,
-    onStartBackup: (List<Long>) -> Unit,
+    onRefreshAlbums: () -> Unit = {},
+    onStartBackup: (List<Long>, BackupAlbumTarget) -> Unit,
     onStopBackup: () -> Unit = {},
     onFreeUpSpace: (List<LocalMediaItem>) -> Unit,
     onDismissBackupSummary: () -> Unit = {},
@@ -112,6 +115,7 @@ fun GalleryScreen(
     onOpenSettings: () -> Unit
 ) {
     var pendingFreeUpDialog by remember { mutableStateOf<FreeUpDialogState?>(null) }
+    var pendingBackupIdsForDialog by remember { mutableStateOf<List<Long>?>(null) }
     var showGridMenu by remember { mutableStateOf(false) }
     val pinchPreviewScale = remember { Animatable(1f) }
     val gestureScope = rememberCoroutineScope()
@@ -264,7 +268,13 @@ fun GalleryScreen(
                 pendingIds = pendingIds,
                 freeUpTargetsCount = freeUpTargets.size,
                 onStartBackup = {
-                    if (isSignedIn) onStartBackup(pendingIds) else onOpenSettings()
+                    if (isSignedIn) {
+                        if (pendingIds.isNotEmpty()) {
+                            pendingBackupIdsForDialog = pendingIds
+                        }
+                    } else {
+                        onOpenSettings()
+                    }
                 },
                 onStopBackup = onStopBackup,
                 onOpenFreeUpDialog = {
@@ -368,6 +378,19 @@ fun GalleryScreen(
                 }
             }
         }
+    }
+
+    pendingBackupIdsForDialog?.let { idsToBackup ->
+        BackupTargetPickerDialog(
+            itemCount = idsToBackup.size,
+            albumPickerStateFlow = albumPickerStateFlow,
+            onRefreshAlbums = onRefreshAlbums,
+            onConfirm = { target ->
+                pendingBackupIdsForDialog = null
+                onStartBackup(idsToBackup, target)
+            },
+            onDismiss = { pendingBackupIdsForDialog = null }
+        )
     }
 
     pendingFreeUpDialog?.let { dialog ->

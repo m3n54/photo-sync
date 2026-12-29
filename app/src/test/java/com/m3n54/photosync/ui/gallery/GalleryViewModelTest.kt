@@ -11,6 +11,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.m3n54.photosync.data.local.FolderAlbumEntity
 import com.m3n54.photosync.data.local.SyncDatabase
 import com.m3n54.photosync.data.local.SyncPreferencesStore
 import com.m3n54.photosync.data.local.SyncSettings
@@ -19,6 +20,8 @@ import com.m3n54.photosync.data.local.SyncedItemEntity
 import com.m3n54.photosync.data.media.LocalMediaItem
 import com.m3n54.photosync.data.media.MediaCacheRepository
 import com.m3n54.photosync.data.media.MediaStoreRepository
+import com.m3n54.photosync.domain.BackupAlbumTarget
+import com.m3n54.photosync.domain.RemoteAlbumInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
@@ -488,5 +491,77 @@ class GalleryViewModelTest {
         assertTrue(state.gridItems[0] is GalleryGridItem.DateHeader)
         assertTrue(state.gridItems[1] is GalleryGridItem.MediaTile)
         assertEquals(1L, (state.gridItems[1] as GalleryGridItem.MediaTile).entry.media.mediaStoreId)
+    }
+
+    @Test
+    fun refreshAvailableAlbumsMergesRemoteRespectsEpochAndStartBackupForwardsTarget() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = Room.inMemoryDatabaseBuilder(app, SyncDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryExecutor { it.run() }
+            .setTransactionExecutor { it.run() }
+            .build()
+        db.folderAlbumDao().upsert(
+            FolderAlbumEntity("Camera", "alb-cam", "Camera", 100L)
+        )
+        var epoch = 1L
+        var remoteCallCount = 0
+        var startedIds: List<Long> = emptyList()
+        var startedTarget: BackupAlbumTarget? = null
+
+        val vm = GalleryViewModel(
+            savedStateHandle = SavedStateHandle(),
+            syncItemDao = db.syncItemDao(),
+            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, testDispatcher), testDispatcher),
+            mediaRepo = MediaStoreRepository(app.contentResolver, testDispatcher),
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            contentResolver = app.contentResolver,
+            folderAlbumDao = db.folderAlbumDao(),
+            fetchRemoteAppAlbums = {
+                remoteCallCount++
+                if (remoteCallCount == 1) {
+                    listOf(
+                        RemoteAlbumInfo("alb-bali", "Liburan Bali"),
+                        RemoteAlbumInfo("alb-cam", "Camera")
+                    )
+                } else {
+                    // Simulate account switch mid-flight -> must not persist
+                    epoch++
+                    listOf(RemoteAlbumInfo("alb-other", "Account Lain"))
+                }
+            },
+            onStartBackupAction = { ids, target ->
+                startedIds = ids
+                startedTarget = target
+            },
+            authEpochProvider = { epoch },
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher
+        )
+        val collectJob = launch { vm.albumPickerState.collect {} }
+        try {
+            vm.refreshAvailableAlbums()
+            val afterFirst = vm.albumPickerState.first { "Liburan Bali" in it.albumTitles }
+            assertTrue("Camera" in afterFirst.albumTitles)
+            assertFalse(afterFirst.remoteError)
+
+            vm.startBackup(
+                ids = listOf(10L, 11L),
+                albumTarget = BackupAlbumTarget.CustomAlbum("Liburan Bali"),
+                clearCurrentSelection = true
+            )
+            assertEquals(listOf(10L, 11L), startedIds)
+            assertEquals(BackupAlbumTarget.CustomAlbum("Liburan Bali"), startedTarget)
+            assertEquals("Liburan Bali", vm.albumPickerState.value.albumTitles.first())
+
+            // Second refresh switches epoch mid-flight -> "Account Lain" must NOT be persisted
+            vm.refreshAvailableAlbums()
+            val dbTitles = db.folderAlbumDao().getAll().map { it.albumTitle }
+            assertFalse("Account Lain" in dbTitles)
+        } finally {
+            collectJob.cancel()
+            vm.viewModelScope.cancel()
+            db.close()
+        }
     }
 }

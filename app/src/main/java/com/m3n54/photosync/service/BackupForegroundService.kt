@@ -11,6 +11,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import com.m3n54.photosync.R
 import com.m3n54.photosync.data.media.MediaPermissionsHelper
+import com.m3n54.photosync.domain.BackupAlbumTarget
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -59,7 +60,9 @@ class BackupForegroundService : Service() {
             }
 
             val requestId = intent?.getLongExtra(EXTRA_REQUEST_ID, -1L) ?: -1L
-            val targetIds = if (requestId >= 0L) pendingRequests.remove(requestId).orEmpty() else emptySet()
+            val pendingRequest = if (requestId >= 0L) pendingRequests.remove(requestId) else null
+            val targetIds = pendingRequest?.mediaIds.orEmpty()
+            val albumTarget = pendingRequest?.albumTarget ?: BackupAlbumTarget.MatchLocalFolder
 
             if (activeJob.get()?.let { !it.isCompleted } == true) {
                 // Do not disturb active sync notification or call stopSelf(latestStartId)
@@ -111,6 +114,7 @@ class BackupForegroundService : Service() {
                     ranNonEmptyQueue = runner.execute(
                         targetIds = targetIds,
                         acquiredGeneration = acquiredGeneration,
+                        albumTarget = albumTarget,
                         onBeforeCoordinator = { handedOff.set(true) },
                         onRunningProgress = { renewWakeLockIfDue(wakeLock) }
                     )
@@ -215,21 +219,34 @@ class BackupForegroundService : Service() {
         private const val WAKELOCK_RENEW_INTERVAL_MS = 10L * 60L * 1000L
         internal const val MAX_QUEUED_REQUESTS = 8
 
-        private val requestIdGenerator = AtomicLong(1L)
-        private val pendingRequests = ConcurrentHashMap<Long, Set<Long>>()
+        internal data class PendingBackupRequest(
+            val mediaIds: Set<Long>,
+            val albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder
+        )
 
-        fun startBackup(context: Context, mediaIds: List<Long>) {
+        private val requestIdGenerator = AtomicLong(1L)
+        private val pendingRequests = ConcurrentHashMap<Long, PendingBackupRequest>()
+
+        fun startBackup(
+            context: Context,
+            mediaIds: List<Long>,
+            albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder
+        ) {
             if (mediaIds.isEmpty()) return
-            enqueueAndStart(context, mediaIds.toSet())
+            enqueueAndStart(context, mediaIds.toSet(), albumTarget)
         }
 
-        internal fun enqueueRequestForIntent(context: Context, targetSet: Set<Long>): Pair<Long, Intent> {
+        internal fun enqueueRequestForIntent(
+            context: Context,
+            targetSet: Set<Long>,
+            albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder
+        ): Pair<Long, Intent> {
             while (pendingRequests.size >= MAX_QUEUED_REQUESTS) {
                 val oldestKey = pendingRequests.keys.minOrNull() ?: break
                 pendingRequests.remove(oldestKey)
             }
             val reqId = requestIdGenerator.getAndIncrement()
-            pendingRequests[reqId] = targetSet
+            pendingRequests[reqId] = PendingBackupRequest(targetSet, albumTarget)
             val intent = Intent(context, BackupForegroundService::class.java)
                 .putExtra(EXTRA_REQUEST_ID, reqId)
             return reqId to intent
@@ -241,8 +258,12 @@ class BackupForegroundService : Service() {
             pendingRequests.clear()
         }
 
-        private fun enqueueAndStart(context: Context, targetSet: Set<Long>) {
-            val (reqId, intent) = enqueueRequestForIntent(context, targetSet)
+        private fun enqueueAndStart(
+            context: Context,
+            targetSet: Set<Long>,
+            albumTarget: BackupAlbumTarget
+        ) {
+            val (reqId, intent) = enqueueRequestForIntent(context, targetSet, albumTarget)
             try {
                 val component = context.startForegroundService(intent)
                 if (component == null) {

@@ -7,6 +7,7 @@ import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.media.LocalMediaItem
 import com.m3n54.photosync.domain.AlbumResolver
 import com.m3n54.photosync.domain.AuthTokenProvider
+import com.m3n54.photosync.domain.BackupAlbumTarget
 import com.m3n54.photosync.domain.PhotosRemoteGateway
 import com.m3n54.photosync.domain.SyncEngine
 import com.m3n54.photosync.domain.SyncProgress
@@ -40,6 +41,7 @@ class SyncRunCoordinator(
         queue: List<LocalMediaItem>,
         expectedEpoch: Long = tokenProvider.currentEpoch(),
         expectedBusGeneration: Long = progressBus.currentGeneration(),
+        albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder,
         onProgressUpdate: (SyncProgress) -> Unit = {}
     ): SyncProgress {
         val startEpoch = expectedEpoch
@@ -83,7 +85,7 @@ class SyncRunCoordinator(
                     }
                     coroutineScope {
                         val syncJob = launch {
-                            engine.syncItems(queue) { progress ->
+                            engine.syncItems(queue, albumTarget = albumTarget) { progress ->
                                 if (tokenProvider.currentEpoch() == startEpoch) {
                                     val adjusted = if (!progress.isRunning && progressBus.isStopRequested()) {
                                         progress.copy(stoppedByUser = true)

@@ -69,18 +69,25 @@ import coil.request.videoFrameMillis
 import com.m3n54.photosync.R
 import com.m3n54.photosync.data.local.SyncStatus
 import com.m3n54.photosync.data.media.LocalMediaItem
+import com.m3n54.photosync.domain.BackupAlbumTarget
+import com.m3n54.photosync.ui.gallery.AlbumPickerState
+import com.m3n54.photosync.ui.gallery.BackupTargetPickerDialog
 import com.m3n54.photosync.ui.gallery.MediaItemWithStatus
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaViewerScreen(
     items: List<MediaItemWithStatus>,
     initialMediaId: Long,
+    albumPickerStateFlow: StateFlow<AlbumPickerState> = MutableStateFlow(AlbumPickerState()),
     isSignedIn: Boolean = true,
     isSyncRunning: Boolean = false,
     isFreeUpInProgress: Boolean = false,
     onBack: () -> Unit,
-    onBackupSingle: (Long) -> Unit,
+    onRefreshAlbums: () -> Unit = {},
+    onBackupSingle: (Long, BackupAlbumTarget) -> Unit,
     onRequireSignIn: () -> Unit = {},
     onDeleteSingle: (LocalMediaItem) -> Unit
 ) {
@@ -128,6 +135,7 @@ fun MediaViewerScreen(
     val current = items.getOrNull(pagerState.currentPage)
     val settledEntry = items.getOrNull(pagerState.settledPage)
     var itemPendingDelete by remember { mutableStateOf<LocalMediaItem?>(null) }
+    var itemIdPendingBackup by remember { mutableStateOf<Long?>(null) }
 
     // Hoist a single lazily-created ExoPlayer for the whole viewer to avoid MediaCodec exhaustion.
     val appContext = LocalContext.current.applicationContext
@@ -254,7 +262,7 @@ fun MediaViewerScreen(
                                     Button(
                                         enabled = !isUploading && !isFreeUpInProgress,
                                         onClick = {
-                                            if (isSignedIn) onBackupSingle(current.media.mediaStoreId)
+                                            if (isSignedIn) itemIdPendingBackup = current.media.mediaStoreId
                                             else onRequireSignIn()
                                         }
                                     ) {
@@ -299,6 +307,19 @@ fun MediaViewerScreen(
                 ZoomableImageBox(entry.media)
             }
         }
+    }
+
+    itemIdPendingBackup?.let { mediaId ->
+        BackupTargetPickerDialog(
+            itemCount = 1,
+            albumPickerStateFlow = albumPickerStateFlow,
+            onRefreshAlbums = onRefreshAlbums,
+            onConfirm = { target ->
+                itemIdPendingBackup = null
+                onBackupSingle(mediaId, target)
+            },
+            onDismiss = { itemIdPendingBackup = null }
+        )
     }
 
     itemPendingDelete?.let { candidate ->

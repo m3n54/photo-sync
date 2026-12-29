@@ -35,6 +35,21 @@
     <string name="sync_summary_done">Backup selesai: %1$d berhasil, %2$d gagal</string>
     <string name="sync_summary_stopped">Backup dihentikan: %1$d berhasil, %2$d gagal</string>
 
+    <string name="backup_target_dialog_title">Pilih Tujuan Backup</string>
+    <string name="backup_target_item_count">%1$d item akan di-backup ke Google Photos.</string>
+    <string name="backup_target_match_folder_title">Ikuti folder HP</string>
+    <string name="backup_target_match_folder_subtitle">Setiap item masuk ke album sesuai nama folder aslinya di HP.</string>
+    <string name="backup_target_custom_album_title">Album spesifik (buatan aplikasi)</string>
+    <string name="backup_target_custom_album_subtitle">Semua item masuk ke satu album pilihan atau album baru.</string>
+    <string name="backup_target_existing_albums_label">Album buatan aplikasi yang tersedia</string>
+    <string name="backup_target_album_name_label">Nama album tujuan / baru</string>
+    <string name="backup_target_album_name_placeholder">Mis. Liburan Bali 2026</string>
+    <string name="backup_target_remote_load_failed">Gagal memuat daftar album terbaru. Album lokal &amp; pembuatan album baru tetap tersedia.</string>
+    <string name="backup_target_app_albums_note">Catatan: Google Photos API hanya mengizinkan aplikasi memilih atau membuat album buatan aplikasi ini.</string>
+    <string name="backup_target_library_only_title">Tanpa album (Library saja)</string>
+    <string name="backup_target_library_only_subtitle">Upload langsung ke Google Photos tanpa memasukkan ke album.</string>
+    <string name="backup_target_confirm_action">Mulai Backup</string>
+
     <string name="free_up_dialog_title">Free up space</string>
     <string name="free_up_dialog_message">Hapus %1$d file (%2$s MB) dari memori HP? Hanya file yang sudah terkonfirmasi sukses ter-backup ke Google Photos yang akan dihapus.</string>
     <string name="free_up_dialog_message_selected">Hapus %1$d file terpilih (%2$s MB) dari memori HP? File yang sudah terkonfirmasi sukses ter-backup ke Google Photos akan dihapus dari perangkat.</string>

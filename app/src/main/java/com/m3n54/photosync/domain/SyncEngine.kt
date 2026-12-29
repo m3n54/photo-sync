@@ -36,8 +36,14 @@ class SyncEngine(
         val contentSha256: String
     )
 
+    private data class SyncGroup(
+        val targetAlbumTitle: String?,
+        val items: List<LocalMediaItem>
+    )
+
     suspend fun syncItems(
         items: List<LocalMediaItem>,
+        albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder,
         onProgress: (SyncProgress) -> Unit
     ) {
         if (items.isEmpty()) return
@@ -50,28 +56,43 @@ class SyncEngine(
         val inFlightItems = linkedMapOf<Long, LocalMediaItem>()
 
         try {
-            val groupedByBucket = items.groupBy { it.bucketName }
-            for ((bucketName, bucketItems) in groupedByBucket) {
+            val groups: List<SyncGroup> = when (albumTarget) {
+                BackupAlbumTarget.MatchLocalFolder ->
+                    items.groupBy { it.bucketName }.map { (bucket, groupItems) ->
+                        SyncGroup(targetAlbumTitle = bucket, items = groupItems)
+                    }
+                is BackupAlbumTarget.CustomAlbum -> {
+                    val sanitized = BackupAlbumTarget.sanitizeAlbumTitle(albumTarget.title)
+                        ?: throw IllegalArgumentException("Nama album tidak boleh kosong.")
+                    listOf(SyncGroup(targetAlbumTitle = sanitized, items = items))
+                }
+                BackupAlbumTarget.LibraryOnly ->
+                    listOf(SyncGroup(targetAlbumTitle = null, items = items))
+            }
+
+            for ((targetAlbumTitle, bucketItems) in groups) {
                 if (!isEpochValid(startEpoch)) break
                 var albumId: String? = null
-                try {
-                    albumId = executeWithEpochAndToken(startEpoch) { token ->
-                        albumResolver.resolveOrCreateAlbumId(token, bucketName)
+                if (targetAlbumTitle != null) {
+                    try {
+                        albumId = executeWithEpochAndToken(startEpoch) { token ->
+                            albumResolver.resolveOrCreateAlbumId(token, targetAlbumTitle)
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (authEx: AuthExpiredException) {
+                        authRequired = true
+                        throw authEx
+                    } catch (err: Exception) {
+                        if (!isEpochValid(startEpoch)) break
+                        val entities = bucketItems.map { item ->
+                            processedIndex++
+                            failed++
+                            entity(item, SyncStatus.FAILED, null, null, err.message ?: "Gagal menyiapkan album", null)
+                        }
+                        syncItemDao.upsertAll(entities)
+                        continue
                     }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (authEx: AuthExpiredException) {
-                    authRequired = true
-                    throw authEx
-                } catch (err: Exception) {
-                    if (!isEpochValid(startEpoch)) break
-                    val entities = bucketItems.map { item ->
-                        processedIndex++
-                        failed++
-                        entity(item, SyncStatus.FAILED, null, null, err.message ?: "Gagal menyiapkan album", null)
-                    }
-                    syncItemDao.upsertAll(entities)
-                    continue
                 }
 
                 for (chunk in chunkByCountAndBytes(bucketItems)) {
@@ -161,10 +182,10 @@ class SyncEngine(
                                 shouldCommitPartialBatchOnCancel()
                             ) {
                                 val resolvedAlbumId = albumId
-                                if (resolvedAlbumId != null) {
+                                if (targetAlbumTitle == null || resolvedAlbumId != null) {
                                     withTimeoutOrNull(FLUSH_ON_STOP_TIMEOUT_MS) {
                                         commitUploadedChunk(
-                                            bucketName = bucketName,
+                                            targetAlbumTitle = targetAlbumTitle,
                                             initialAlbumId = resolvedAlbumId,
                                             uploadedChunk = uploadedChunk,
                                             startEpoch = startEpoch,
@@ -185,8 +206,8 @@ class SyncEngine(
                     if (uploadedChunk.isEmpty()) continue
 
                     commitUploadedChunk(
-                        bucketName = bucketName,
-                        initialAlbumId = albumId!!,
+                        targetAlbumTitle = targetAlbumTitle,
+                        initialAlbumId = albumId,
                         uploadedChunk = uploadedChunk,
                         startEpoch = startEpoch,
                         inFlightItems = inFlightItems,
@@ -232,12 +253,12 @@ class SyncEngine(
     }
 
     private suspend fun commitUploadedChunk(
-        bucketName: String,
-        initialAlbumId: String,
+        targetAlbumTitle: String?,
+        initialAlbumId: String?,
         uploadedChunk: List<UploadedEntry>,
         startEpoch: Long,
         inFlightItems: MutableMap<Long, LocalMediaItem>,
-        onAlbumResolved: (String) -> Unit,
+        onAlbumResolved: (String?) -> Unit,
         onCompleted: () -> Unit,
         onFailed: () -> Unit,
         onAuthExpired: () -> Unit,
@@ -249,11 +270,11 @@ class SyncEngine(
             val outcomes = try {
                 batchCreateWithRetry(activeAlbumId, uploadedChunk, startEpoch)
             } catch (httpEx: HttpApiException) {
-                if (httpEx.statusCode in RETRYABLE_ALBUM_ERROR_CODES) {
+                if (httpEx.statusCode in RETRYABLE_ALBUM_ERROR_CODES && targetAlbumTitle != null) {
                     if (!isEpochValid(startEpoch)) return
-                    albumResolver.evictBucket(bucketName)
+                    albumResolver.evictBucket(targetAlbumTitle)
                     activeAlbumId = executeWithEpochAndToken(startEpoch) { token ->
-                        albumResolver.resolveOrCreateAlbumId(token, bucketName)
+                        albumResolver.resolveOrCreateAlbumId(token, targetAlbumTitle)
                     }
                     activeAlbumIdForFailure = activeAlbumId
                     onAlbumResolved(activeAlbumId)
@@ -378,7 +399,7 @@ class SyncEngine(
     }
 
     private suspend fun batchCreateWithRetry(
-        albumId: String,
+        albumId: String?,
         entries: List<UploadedEntry>,
         startEpoch: Long
     ): List<BatchCreateOutcome> {

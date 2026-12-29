@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import androidx.test.core.app.ApplicationProvider
+import com.m3n54.photosync.domain.BackupAlbumTarget
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +32,7 @@ class FakeBackupHostApplication : Application(), BackupServiceHost {
         override suspend fun execute(
             targetIds: Set<Long>,
             acquiredGeneration: Long,
+            albumTarget: BackupAlbumTarget,
             onBeforeCoordinator: () -> Unit,
             onRunningProgress: () -> Unit
         ): Boolean = false
@@ -62,8 +64,10 @@ class BackupForegroundServiceTest {
         progressBus.resetAll()
     }
 
-    private fun startIntentFor(ids: Set<Long>): Intent =
-        BackupForegroundService.enqueueRequestForIntent(app, ids).second
+    private fun startIntentFor(
+        ids: Set<Long>,
+        albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder
+    ): Intent = BackupForegroundService.enqueueRequestForIntent(app, ids, albumTarget).second
 
     private fun installRunner(
         dispatcher: CoroutineDispatcher,
@@ -74,6 +78,7 @@ class BackupForegroundServiceTest {
             override suspend fun execute(
                 targetIds: Set<Long>,
                 acquiredGeneration: Long,
+                albumTarget: BackupAlbumTarget,
                 onBeforeCoordinator: () -> Unit,
                 onRunningProgress: () -> Unit
             ): Boolean = block(targetIds, onBeforeCoordinator)
@@ -328,5 +333,36 @@ class BackupForegroundServiceTest {
         testScheduler.advanceUntilIdle()
         assertFalse(progressBus.isSyncActive())
         assertEquals(2, shadowService.stopSelfId)
+    }
+
+    @Test
+    fun onStartCommandForwardsCustomAlbumTargetToRunner() = runTest {
+        val service = Robolectric.buildService(BackupForegroundService::class.java).create().get()
+        var receivedTarget: BackupAlbumTarget? = null
+        var receivedIds: Set<Long> = emptySet()
+
+        app.runner = object : BackupServiceRunner {
+            override val dispatcher: CoroutineDispatcher = StandardTestDispatcher(testScheduler)
+            override suspend fun execute(
+                targetIds: Set<Long>,
+                acquiredGeneration: Long,
+                albumTarget: BackupAlbumTarget,
+                onBeforeCoordinator: () -> Unit,
+                onRunningProgress: () -> Unit
+            ): Boolean {
+                receivedIds = targetIds
+                receivedTarget = albumTarget
+                onBeforeCoordinator()
+                progressBus.releaseIfGeneration(acquiredGeneration)
+                return true
+            }
+        }
+
+        val customTarget = BackupAlbumTarget.CustomAlbum("Liburan Bali")
+        service.onStartCommand(startIntentFor(setOf(7L, 8L), customTarget), 0, 1)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(setOf(7L, 8L), receivedIds)
+        assertEquals(customTarget, receivedTarget)
     }
 }

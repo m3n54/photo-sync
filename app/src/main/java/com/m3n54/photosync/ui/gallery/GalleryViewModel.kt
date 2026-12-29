@@ -7,6 +7,8 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.m3n54.photosync.R
+import com.m3n54.photosync.data.local.FolderAlbumDao
+import com.m3n54.photosync.data.local.FolderAlbumEntity
 import com.m3n54.photosync.data.local.GallerySyncRecord
 import com.m3n54.photosync.data.local.SyncItemDao
 import com.m3n54.photosync.data.local.SyncPreferencesStore
@@ -20,15 +22,18 @@ import com.m3n54.photosync.data.media.MediaCacheRepository
 import com.m3n54.photosync.data.media.MediaDeleteHelper
 import com.m3n54.photosync.data.media.MediaStoreRepository
 import com.m3n54.photosync.data.media.RecoverableDeleteItem
+import com.m3n54.photosync.domain.BackupAlbumTarget
 import com.m3n54.photosync.domain.DuplicateChecker
 import com.m3n54.photosync.domain.DuplicateIndex
 import com.m3n54.photosync.domain.FreeUpVerifier
 import com.m3n54.photosync.domain.PendingQueueFilter
+import com.m3n54.photosync.domain.RemoteAlbumInfo
 import com.m3n54.photosync.domain.SyncProgress
 import com.m3n54.photosync.service.BackupProgressBus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -85,6 +90,12 @@ data class GalleryUiState(
     val hasPartialMediaAccess: Boolean = false,
     val isFreeUpInProgress: Boolean = false,
     val gridColumns: Int = SyncSettings.DEFAULT_GRID_COLUMNS
+)
+
+data class AlbumPickerState(
+    val albumTitles: List<String> = emptyList(),
+    val isLoadingRemote: Boolean = false,
+    val remoteError: Boolean = false
 )
 
 sealed interface FreeUpEvent {
@@ -247,8 +258,10 @@ class GalleryViewModel(
     private val contentResolver: ContentResolver,
     private val progressBus: BackupProgressBus = BackupProgressBus(),
     isSignedInSource: Flow<Boolean> = flowOf(false),
+    private val folderAlbumDao: FolderAlbumDao? = null,
+    private val fetchRemoteAppAlbums: (suspend () -> List<RemoteAlbumInfo>)? = null,
     private val onRefreshAuthSession: () -> Unit = {},
-    private val onStartBackupAction: (List<Long>) -> Unit = {},
+    private val onStartBackupAction: (List<Long>, BackupAlbumTarget) -> Unit = { _, _ -> },
     private val onStopBackupAction: () -> Unit = {},
     private val authEpochProvider: () -> Long = { 0L },
     private val onBeforeReadDb: suspend () -> Unit = {},
@@ -260,6 +273,12 @@ class GalleryViewModel(
     private val selectedIds = MutableStateFlow<Set<Long>>(emptySet())
     private val partialAccess = MutableStateFlow(false)
     private val freeUpInProgress = MutableStateFlow(false)
+    private val albumSyncLoading = MutableStateFlow(false)
+    private val albumSyncError = MutableStateFlow(false)
+    private val lastUsedCustomAlbum = MutableStateFlow<String?>(null)
+
+    @Volatile
+    private var albumRefreshJob: Job? = null
 
     private val _freeUpEvents = Channel<FreeUpEvent>(Channel.BUFFERED)
     val freeUpEvents: Flow<FreeUpEvent> = _freeUpEvents.receiveAsFlow()
@@ -274,6 +293,31 @@ class GalleryViewModel(
     val isSignedIn: StateFlow<Boolean> = isSignedInSource
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    private val localAlbumTitlesFlow: Flow<List<String>> =
+        (folderAlbumDao?.observeAll()?.conflate() ?: flowOf(emptyList()))
+            .map { entities ->
+                entities.mapNotNull { BackupAlbumTarget.sanitizeAlbumTitle(it.albumTitle) }.distinct()
+            }
+            .distinctUntilChanged()
+
+    val albumPickerState: StateFlow<AlbumPickerState> = combine(
+        localAlbumTitlesFlow,
+        lastUsedCustomAlbum,
+        albumSyncLoading,
+        albumSyncError
+    ) { localTitles, lastCustom, isLoading, hasError ->
+        val ordered = if (lastCustom != null && lastCustom in localTitles) {
+            listOf(lastCustom) + localTitles.filterNot { it == lastCustom }
+        } else {
+            localTitles
+        }
+        AlbumPickerState(
+            albumTitles = ordered,
+            isLoadingRemote = isLoading,
+            remoteError = hasError
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AlbumPickerState())
 
     private val recoverableQueue = ArrayDeque<RecoverableDeleteItem>()
     private var activeRecoverableItem: RecoverableDeleteItem? = null
@@ -364,9 +408,61 @@ class GalleryViewModel(
         }
     }
 
-    fun startBackup(ids: List<Long>, clearCurrentSelection: Boolean = false) {
+    fun refreshAvailableAlbums() {
+        val fetcher = fetchRemoteAppAlbums ?: return
+        val dao = folderAlbumDao ?: return
+        if (albumRefreshJob?.isActive == true) return
+
+        val startEpoch = authEpochProvider()
+        albumSyncLoading.value = true
+        albumSyncError.value = false
+        albumRefreshJob = viewModelScope.launch(ioDispatcher) {
+            try {
+                onBeforeReadDb()
+                if (authEpochProvider() != startEpoch) return@launch
+                val remoteAlbums = fetcher()
+                if (authEpochProvider() != startEpoch) return@launch
+
+                val existingByBucket = dao.getAll().associateBy { it.bucketName }
+                val now = System.currentTimeMillis()
+                val merged = LinkedHashMap<String, FolderAlbumEntity>()
+                for (album in remoteAlbums) {
+                    val title = BackupAlbumTarget.sanitizeAlbumTitle(album.title) ?: continue
+                    val id = album.id.trim().takeIf { it.isNotEmpty() } ?: continue
+                    if (title in merged) continue
+                    val existing = existingByBucket[title]
+                    merged[title] = FolderAlbumEntity(
+                        bucketName = title,
+                        googleAlbumId = id,
+                        albumTitle = title,
+                        createdAt = existing?.createdAt ?: now
+                    )
+                }
+                if (merged.isNotEmpty() && authEpochProvider() == startEpoch) {
+                    dao.upsertAll(merged.values.toList())
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                if (authEpochProvider() == startEpoch) {
+                    albumSyncError.value = true
+                }
+            } finally {
+                albumSyncLoading.value = false
+            }
+        }
+    }
+
+    fun startBackup(
+        ids: List<Long>,
+        albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder,
+        clearCurrentSelection: Boolean = false
+    ) {
         if (ids.isEmpty()) return
-        onStartBackupAction(ids)
+        if (albumTarget is BackupAlbumTarget.CustomAlbum) {
+            lastUsedCustomAlbum.value = BackupAlbumTarget.sanitizeAlbumTitle(albumTarget.title)
+        }
+        onStartBackupAction(ids, albumTarget)
         if (clearCurrentSelection) {
             clearSelection()
         }

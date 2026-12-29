@@ -81,6 +81,8 @@ class SyncRunCoordinatorTest {
     }
 
     private val emptyFolderAlbumDao = object : FolderAlbumDao {
+        override fun observeAll(): Flow<List<FolderAlbumEntity>> = flowOf(emptyList())
+        override suspend fun getAll(): List<FolderAlbumEntity> = emptyList()
         override suspend fun getByBucket(bucketName: String): FolderAlbumEntity? =
             FolderAlbumEntity(bucketName, "album-1", bucketName, 1L)
         override suspend fun upsert(entity: FolderAlbumEntity) = Unit

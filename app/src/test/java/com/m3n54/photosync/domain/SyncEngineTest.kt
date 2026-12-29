@@ -13,6 +13,7 @@ import java.io.IOException
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -662,5 +663,141 @@ class SyncEngineTest {
         engine.syncItems(largeVideos) {}
         assertEquals(listOf(1, 1, 1), batchSizes)
         assertEquals(3, db.syncItemDao().getByStatus(SyncStatus.SYNCED).size)
+    }
+
+    @Test
+    fun customAlbumTargetUploadsMultipleBucketsIntoSingleAlbumPreservesLocalBucketsAndRetriesEvict() = runTest {
+        db.folderAlbumDao().upsert(
+            FolderAlbumEntity(
+                bucketName = "Liburan Bali",
+                googleAlbumId = "stale-alb-id",
+                albumTitle = "Liburan Bali",
+                createdAt = 1000L
+            )
+        )
+        val createdTitles = mutableListOf<String>()
+        val batchAlbumIds = mutableListOf<String?>()
+        var firstBatch = true
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ): UploadResult = UploadResult("tok-$fileName", "sha-$fileName")
+
+            override suspend fun listAppAlbums(accessToken: String): List<RemoteAlbumInfo> = emptyList()
+
+            override suspend fun createAlbum(accessToken: String, title: String): RemoteAlbumInfo {
+                createdTitles.add(title)
+                return RemoteAlbumInfo("fresh-bali-id", title)
+            }
+
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> {
+                batchAlbumIds.add(albumId)
+                if (firstBatch) {
+                    firstBatch = false
+                    throw HttpApiException(404, "Album deleted remotely")
+                }
+                return items.map { BatchCreateOutcome(it.uploadToken, true, "m-${it.uploadToken}", null) }
+            }
+        }
+
+        val mixedItems = listOf(
+            LocalMediaItem(1L, Uri.parse("content://media/1"), "IMG_1.jpg", "Camera", "image/jpeg", 100L, 1000L, 1L, false),
+            LocalMediaItem(2L, Uri.parse("content://media/2"), "WA_2.jpg", "WhatsApp Images", "image/jpeg", 200L, 2000L, 2L, false)
+        )
+        val engine = SyncEngine(
+            tokenProvider = passThroughTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L)
+        )
+
+        var lastProgress = SyncProgress()
+        engine.syncItems(
+            items = mixedItems,
+            albumTarget = BackupAlbumTarget.CustomAlbum("Liburan Bali")
+        ) { lastProgress = it }
+
+        assertEquals(listOf("Liburan Bali"), createdTitles)
+        assertEquals(listOf("stale-alb-id", "fresh-bali-id"), batchAlbumIds)
+        assertEquals(2, lastProgress.completedCount)
+        assertEquals(0, lastProgress.failedCount)
+
+        val rows = db.syncItemDao().getByStatus(SyncStatus.SYNCED).associateBy { it.mediaStoreId }
+        assertEquals("Camera", rows[1L]?.bucketName)
+        assertEquals("WhatsApp Images", rows[2L]?.bucketName)
+        assertEquals("fresh-bali-id", rows[1L]?.googleAlbumId)
+        assertEquals("fresh-bali-id", rows[2L]?.googleAlbumId)
+    }
+
+    @Test
+    fun libraryOnlyTargetUploadsWithNullAlbumIdWithoutCallingAlbumEndpoints() = runTest {
+        var albumEndpointCalled = false
+        val receivedAlbumIds = mutableListOf<String?>()
+        val gateway = object : PhotosRemoteGateway {
+            override suspend fun uploadResumable(
+                accessToken: String,
+                contentUri: Uri,
+                fileName: String,
+                mimeType: String,
+                sizeBytes: Long,
+                onProgress: (Long, Long) -> Unit
+            ): UploadResult = UploadResult("tok-$fileName", "sha-$fileName")
+
+            override suspend fun listAppAlbums(accessToken: String): List<RemoteAlbumInfo> {
+                albumEndpointCalled = true
+                return emptyList()
+            }
+
+            override suspend fun createAlbum(accessToken: String, title: String): RemoteAlbumInfo {
+                albumEndpointCalled = true
+                return RemoteAlbumInfo("unused", title)
+            }
+
+            override suspend fun batchCreateMediaItems(
+                accessToken: String,
+                albumId: String?,
+                items: List<BatchUploadItem>
+            ): List<BatchCreateOutcome> {
+                receivedAlbumIds.add(albumId)
+                return items.map { BatchCreateOutcome(it.uploadToken, true, "m-${it.uploadToken}", null) }
+            }
+        }
+
+        val engine = SyncEngine(
+            tokenProvider = passThroughTokens,
+            syncItemDao = db.syncItemDao(),
+            albumResolver = AlbumResolver(db.folderAlbumDao(), gateway),
+            apiClient = gateway,
+            retryPolicy = RetryPolicy(maxAttempts = 1, baseDelayMs = 1L)
+        )
+
+        engine.syncItems(items(2), albumTarget = BackupAlbumTarget.LibraryOnly) {}
+
+        assertFalse(albumEndpointCalled)
+        assertEquals(listOf<String?>(null), receivedAlbumIds)
+        val rows = db.syncItemDao().getByStatus(SyncStatus.SYNCED)
+        assertEquals(2, rows.size)
+        assertTrue(rows.all { it.googleAlbumId == null && !it.contentSha256.isNullOrBlank() })
+    }
+
+    @Test
+    fun backupAlbumTargetSanitizesControlCharsAndRejectsBlank() {
+        assertNull(BackupAlbumTarget.sanitizeAlbumTitle(null))
+        assertNull(BackupAlbumTarget.sanitizeAlbumTitle("   \n\t  "))
+        assertEquals("Liburan Bali", BackupAlbumTarget.sanitizeAlbumTitle("  Liburan\n\tBali\u0007  "))
+        assertEquals(
+            BackupAlbumTarget.MAX_ALBUM_TITLE_LENGTH,
+            BackupAlbumTarget.sanitizeAlbumTitle("a".repeat(200))?.length
+        )
     }
 }
