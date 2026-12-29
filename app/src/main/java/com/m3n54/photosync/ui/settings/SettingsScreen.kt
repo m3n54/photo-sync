@@ -41,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.m3n54.photosync.R
+import com.m3n54.photosync.domain.OAuthBrowserOption
 import java.io.File
 import java.util.Locale
 
@@ -49,7 +50,8 @@ import java.util.Locale
 fun SettingsScreen(
     uiState: SettingsUiState,
     onBack: () -> Unit,
-    onLoginClick: () -> Unit,
+    onSelectOAuthBrowser: (String) -> Unit = {},
+    onLoginClick: (allowUnpinned: Boolean, expectedPackageName: String?) -> Unit,
     onSignOut: () -> Unit,
     onToggleAutoBackup: (Boolean) -> Unit,
     onToggleWifiOnly: (Boolean) -> Unit,
@@ -67,12 +69,14 @@ fun SettingsScreen(
 ) {
     var showSignOutDialog by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
+    var pendingUnpinnedBrowser by remember { mutableStateOf<OAuthBrowserOption?>(null) }
 
     val syncSettings = uiState.syncSettings
     val folderChoices = remember(uiState.availableBuckets, syncSettings.monitoredFolders) {
         (uiState.availableBuckets + syncSettings.monitoredFolders).distinct().sorted()
     }
-    val canLaunchLogin = uiState.isClientIdValid && uiState.resolvedBrowserName != null
+    val selectedBrowser = uiState.selectedBrowser
+    val canLaunchLogin = uiState.isClientIdValid && selectedBrowser != null
 
     Scaffold(
         topBar = {
@@ -111,12 +115,49 @@ fun SettingsScreen(
                         },
                         style = MaterialTheme.typography.bodyMedium
                     )
+                    if (uiState.availableBrowsers.size > 1) {
+                        Text(
+                            stringResource(R.string.settings_browser_picker_label),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            uiState.availableBrowsers.forEach { browser ->
+                                FilterChip(
+                                    selected = selectedBrowser?.packageName == browser.packageName,
+                                    onClick = { onSelectOAuthBrowser(browser.packageName) },
+                                    label = {
+                                        Text(
+                                            if (browser.isVerifiedPinned) {
+                                                browser.displayName
+                                            } else {
+                                                stringResource(
+                                                    R.string.settings_browser_chip_unpinned,
+                                                    browser.displayName
+                                                )
+                                            }
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
                     Text(
-                        uiState.resolvedBrowserName?.let {
-                            stringResource(R.string.settings_browser_selected, it)
-                        } ?: stringResource(R.string.settings_browser_missing),
+                        when {
+                            selectedBrowser == null -> stringResource(R.string.settings_browser_missing)
+                            selectedBrowser.isVerifiedPinned -> stringResource(
+                                R.string.settings_browser_selected_verified,
+                                selectedBrowser.displayName
+                            )
+                            else -> stringResource(
+                                R.string.settings_browser_selected_unpinned_warning,
+                                selectedBrowser.displayName
+                            )
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (uiState.resolvedBrowserName != null) {
+                        color = if (selectedBrowser != null && selectedBrowser.isVerifiedPinned) {
                             MaterialTheme.colorScheme.onSurfaceVariant
                         } else {
                             MaterialTheme.colorScheme.error
@@ -124,12 +165,23 @@ fun SettingsScreen(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = onLoginClick,
+                            onClick = {
+                                val target = selectedBrowser ?: return@Button
+                                if (target.isVerifiedPinned) {
+                                    onLoginClick(false, target.packageName)
+                                } else {
+                                    pendingUnpinnedBrowser = target
+                                }
+                            },
                             enabled = canLaunchLogin
                         ) {
+                            val browserLabel = selectedBrowser?.displayName ?: "Browser"
                             Text(
-                                if (uiState.isSignedIn) stringResource(R.string.settings_btn_switch_account)
-                                else stringResource(R.string.settings_btn_login_browser, uiState.resolvedBrowserName ?: "Browser")
+                                if (uiState.isSignedIn) {
+                                    stringResource(R.string.settings_btn_switch_account_browser, browserLabel)
+                                } else {
+                                    stringResource(R.string.settings_btn_login_browser, browserLabel)
+                                }
                             )
                         }
                         if (uiState.isSignedIn) {
@@ -328,6 +380,43 @@ fun SettingsScreen(
                 Text(uiState.statusMessage, color = MaterialTheme.colorScheme.secondary)
             }
         }
+    }
+
+    val confirmUnpinned = pendingUnpinnedBrowser
+    if (confirmUnpinned != null) {
+        AlertDialog(
+            onDismissRequest = { pendingUnpinnedBrowser = null },
+            title = {
+                Text(
+                    stringResource(
+                        R.string.settings_unpinned_browser_confirm_title,
+                        confirmUnpinned.displayName
+                    )
+                )
+            },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.settings_unpinned_browser_confirm_body,
+                        confirmUnpinned.displayName,
+                        confirmUnpinned.packageName
+                    )
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    pendingUnpinnedBrowser = null
+                    onLoginClick(true, confirmUnpinned.packageName)
+                }) {
+                    Text(stringResource(R.string.settings_unpinned_browser_confirm_action))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingUnpinnedBrowser = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
     }
 
     if (showSignOutDialog) {

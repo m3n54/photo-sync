@@ -13,7 +13,8 @@ data class SyncSettings(
     val monitorAllFolders: Boolean = true,
     val monitoredFolders: Set<String> = emptySet(),
     val intervalHours: Long = DEFAULT_INTERVAL_HOURS,
-    val galleryGridColumns: Int = DEFAULT_GRID_COLUMNS
+    val galleryGridColumns: Int = DEFAULT_GRID_COLUMNS,
+    val preferredOAuthBrowserPackage: String? = null
 ) {
     companion object {
         const val DEFAULT_INTERVAL_HOURS = 6L
@@ -70,10 +71,15 @@ class SyncPreferencesStore internal constructor(context: Context) {
         update { copy(galleryGridColumns = validColumns) }
     }
 
+    fun setPreferredOAuthBrowserPackage(packageName: String?) {
+        val normalized = packageName?.trim()?.takeIf { it.isNotEmpty() }
+        update { copy(preferredOAuthBrowserPackage = normalized) }
+    }
+
     private inline fun update(transform: SyncSettings.() -> SyncSettings) {
         synchronized(this) {
             val next = _settings.value.transform()
-            prefs.edit()
+            val editor = prefs.edit()
                 .putBoolean(KEY_AUTO_BACKUP, next.autoBackupEnabled)
                 .putBoolean(KEY_WIFI_ONLY, next.wifiOnly)
                 .putBoolean(KEY_REQUIRE_CHARGING, next.requireCharging)
@@ -81,13 +87,21 @@ class SyncPreferencesStore internal constructor(context: Context) {
                 .putStringSet(KEY_MONITORED_FOLDERS, next.monitoredFolders.toSet())
                 .putLong(KEY_INTERVAL_HOURS, next.intervalHours)
                 .putInt(KEY_GALLERY_GRID_COLUMNS, next.galleryGridColumns)
-                .apply()
+            if (next.preferredOAuthBrowserPackage != null) {
+                editor.putString(KEY_PREFERRED_OAUTH_BROWSER_PACKAGE, next.preferredOAuthBrowserPackage)
+            } else {
+                editor.remove(KEY_PREFERRED_OAUTH_BROWSER_PACKAGE)
+            }
+            editor.apply()
             _settings.value = next
         }
     }
 
     private fun readFromPrefs(): SyncSettings {
         val folders = prefs.getStringSet(KEY_MONITORED_FOLDERS, emptySet()).orEmpty().toSet()
+        val preferredBrowser = prefs.getString(KEY_PREFERRED_OAUTH_BROWSER_PACKAGE, null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
         return SyncSettings(
             autoBackupEnabled = prefs.getBoolean(KEY_AUTO_BACKUP, false),
             wifiOnly = prefs.getBoolean(KEY_WIFI_ONLY, true),
@@ -99,7 +113,8 @@ class SyncPreferencesStore internal constructor(context: Context) {
             galleryGridColumns = prefs.getInt(
                 KEY_GALLERY_GRID_COLUMNS,
                 SyncSettings.DEFAULT_GRID_COLUMNS
-            ).coerceIn(SyncSettings.MIN_GRID_COLUMNS, SyncSettings.MAX_GRID_COLUMNS)
+            ).coerceIn(SyncSettings.MIN_GRID_COLUMNS, SyncSettings.MAX_GRID_COLUMNS),
+            preferredOAuthBrowserPackage = preferredBrowser
         )
     }
 
@@ -112,6 +127,7 @@ class SyncPreferencesStore internal constructor(context: Context) {
         private const val KEY_MONITORED_FOLDERS = "monitored_folders"
         private const val KEY_INTERVAL_HOURS = "interval_hours"
         private const val KEY_GALLERY_GRID_COLUMNS = "gallery_grid_columns"
+        private const val KEY_PREFERRED_OAUTH_BROWSER_PACKAGE = "preferred_oauth_browser_package"
 
         @Volatile
         private var INSTANCE: SyncPreferencesStore? = null

@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -96,5 +97,25 @@ class SyncPreferencesStoreTest {
             SyncSettings.MAX_GRID_COLUMNS,
             SyncPreferencesStore(context).currentSettings().galleryGridColumns
         )
+    }
+
+    @Test
+    fun persistsAndNormalizesPreferredOAuthBrowserPackage() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assertNull(store.currentSettings().preferredOAuthBrowserPackage)
+
+        store.setPreferredOAuthBrowserPackage("  com.opera.browser  ")
+        assertEquals("com.opera.browser", store.currentSettings().preferredOAuthBrowserPackage)
+        assertEquals("com.opera.browser", SyncPreferencesStore(context).currentSettings().preferredOAuthBrowserPackage)
+
+        store.setPreferredOAuthBrowserPackage("   ")
+        assertNull(store.currentSettings().preferredOAuthBrowserPackage)
+        assertNull(SyncPreferencesStore(context).currentSettings().preferredOAuthBrowserPackage)
+
+        store.setPreferredOAuthBrowserPackage("org.mozilla.firefox")
+        assertEquals("org.mozilla.firefox", store.currentSettings().preferredOAuthBrowserPackage)
+
+        store.setPreferredOAuthBrowserPackage(null)
+        assertNull(store.currentSettings().preferredOAuthBrowserPackage)
     }
 }

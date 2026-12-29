@@ -76,7 +76,9 @@ class GoogleAuthManager(
     private val nowSecondsProvider: () -> Long = { System.currentTimeMillis() / 1000L },
     private val browsersProvider: () -> List<BrowserDescriptor> = {
         BrowserSelector.getAllBrowsers(context.applicationContext)
-    }
+    },
+    private val preferredBrowserPackageProvider: () -> String? = { null },
+    private val clientIdProvider: () -> String = { BuildConfig.GOOGLE_CLIENT_ID }
 ) : AuthTokenProvider {
 
     private val appContext = context.applicationContext
@@ -122,32 +124,37 @@ class GoogleAuthManager(
     val authSession: StateFlow<AuthSession> = _authSession.asStateFlow()
 
     fun refreshSession() {
-        val browser = resolvePreferredBrowser()
+        val (eligible, selected) = resolveBrowserSelection()
         synchronized(stateLock) {
             val state = loadOrCacheStateLocked()
             _authSession.value = AuthSession(
                 isSignedIn = state?.isAuthorized == true,
                 email = authStore.loadUserEmail(),
                 accountSub = authStore.loadAccountSub(),
-                resolvedBrowserName = browser?.let { matcher.browserDisplayName(it.packageName) }
+                availableBrowsers = eligible.map { it.option },
+                selectedBrowser = selected?.option
             )
         }
     }
 
-    private fun resolveClientId(): String = BuildConfig.GOOGLE_CLIENT_ID.trim()
+    private fun resolveClientId(): String = clientIdProvider().trim()
 
     private fun resolveRedirectUri(): Uri = Uri.parse("${BuildConfig.OAUTH_REDIRECT_SCHEME}:/oauth2redirect")
 
-    private fun resolvePreferredBrowser(): BrowserDescriptor? {
-        val browsers = browsersProvider()
-        return matcher.selectBestBrowser(browsers)
+    private fun resolveBrowserSelection(): Pair<List<NonChromeBrowserMatcher.BrowserCandidate>, NonChromeBrowserMatcher.BrowserCandidate?> {
+        val eligible = matcher.findEligibleBrowsers(browsersProvider())
+        val selected = matcher.resolveSelectedBrowser(eligible, preferredBrowserPackageProvider())
+        return eligible to selected
     }
 
-    private fun buildPinnedAuthService(pinnedBrowser: BrowserDescriptor): AuthorizationService {
+    private fun buildPinnedAuthService(selected: NonChromeBrowserMatcher.BrowserCandidate): AuthorizationService {
+        val target = selected.descriptor
+        val expectedTrust = selected.option.trustLevel
         val exactMatcher = BrowserMatcher { descriptor ->
-            descriptor.packageName == pinnedBrowser.packageName &&
-                descriptor.useCustomTab == pinnedBrowser.useCustomTab &&
-                matcher.matches(descriptor)
+            descriptor.packageName == target.packageName &&
+                descriptor.useCustomTab == target.useCustomTab &&
+                descriptor.signatureHashes == target.signatureHashes &&
+                matcher.classify(descriptor) == expectedTrust
         }
         val config = AppAuthConfiguration.Builder()
             .setBrowserMatcher(exactMatcher)
@@ -155,16 +162,31 @@ class GoogleAuthManager(
         return AuthorizationService(appContext, config)
     }
 
-    fun createAuthIntent(): Intent {
+    fun createAuthIntent(
+        allowUnpinned: Boolean = false,
+        expectedPackageName: String? = null
+    ): Intent {
         val intentGen = authIntentGeneration.get()
         val clientId = resolveClientId()
         require(OAuthClientIdValidator.isValid(clientId)) {
             "GOOGLE_CLIENT_ID di local.properties kosong atau tidak valid. Isi lalu rebuild APK."
         }
-        val selectedBrowser = resolvePreferredBrowser()
-            ?: throw IllegalStateException(
-                "Tidak ditemukan browser non-Chrome terverifikasi (install Firefox atau Samsung Internet terlebih dahulu)."
+        val (_, selectedBrowser) = resolveBrowserSelection()
+        if (selectedBrowser == null) {
+            throw IllegalStateException(
+                "Tidak ditemukan browser non-Chrome yang didukung (install Opera, Firefox, atau Samsung Internet terlebih dahulu)."
             )
+        }
+        if (expectedPackageName != null && selectedBrowser.option.packageName != expectedPackageName) {
+            throw IllegalStateException(
+                "Pilihan browser berubah. Silakan pilih ulang browser di Pengaturan."
+            )
+        }
+        if (!selectedBrowser.option.isVerifiedPinned && !allowUnpinned) {
+            throw IllegalStateException(
+                "Browser ${selectedBrowser.option.displayName} belum terverifikasi signature-nya. Konfirmasi terlebih dahulu sebelum login."
+            )
+        }
 
         val request = AuthorizationRequest.Builder(
             serviceConfig,

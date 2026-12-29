@@ -2,12 +2,31 @@ package com.m3n54.photosync.domain
 
 class AuthExpiredException(message: String) : Exception(message)
 
+enum class BrowserTrustLevel {
+    VERIFIED_PINNED,
+    UNPINNED_WARNING
+}
+
+data class OAuthBrowserOption(
+    val packageName: String,
+    val displayName: String,
+    val trustLevel: BrowserTrustLevel,
+    val useCustomTab: Boolean
+) {
+    val isVerifiedPinned: Boolean
+        get() = trustLevel == BrowserTrustLevel.VERIFIED_PINNED
+}
+
 data class AuthSession(
     val isSignedIn: Boolean = false,
     val email: String? = null,
     val accountSub: String? = null,
-    val resolvedBrowserName: String? = null
-)
+    val availableBrowsers: List<OAuthBrowserOption> = emptyList(),
+    val selectedBrowser: OAuthBrowserOption? = null
+) {
+    val resolvedBrowserName: String?
+        get() = selectedBrowser?.displayName
+}
 
 interface AuthTokenProvider {
     fun currentEpoch(): Long = 0L

@@ -22,8 +22,10 @@ import com.m3n54.photosync.LoopbackUpdateUrlPolicy
 import com.m3n54.photosync.R
 import com.m3n54.photosync.auth.GoogleAuthManager
 import com.m3n54.photosync.auth.GoogleTokenEndpointPolicy
+import com.m3n54.photosync.auth.NonChromeBrowserMatcher
 import com.m3n54.photosync.auth.TokenEndpointPolicy
 import com.m3n54.photosync.buildTestIdToken
+import com.m3n54.photosync.domain.BrowserTrustLevel
 import com.m3n54.photosync.data.local.FolderAlbumEntity
 import com.m3n54.photosync.data.local.SyncDatabase
 import com.m3n54.photosync.data.local.SyncPreferencesStore
@@ -114,20 +116,22 @@ class SettingsViewModelTest {
         browsersProvider: () -> List<BrowserDescriptor> = { emptyList() },
         verifyDownloadedApk: (java.io.File) -> Unit = {}
     ): Pair<SettingsViewModel, GoogleAuthManager> {
+        val prefsStore = SyncPreferencesStore.getInstance(app)
         val auth = GoogleAuthManager(
             context = app,
             authStore = store,
             httpClient = httpClient,
             ioDispatcher = dispatcher,
             tokenEndpointPolicy = tokenEndpointPolicy,
-            browsersProvider = browsersProvider
+            browsersProvider = browsersProvider,
+            preferredBrowserPackageProvider = { prefsStore.currentSettings().preferredOAuthBrowserPackage }
         )
         val cleaner = AccountDataCleaner(app, store, db, progressBus, dispatcher)
         val vm = SettingsViewModel(
             appContext = app,
             authManager = auth,
             authStore = store,
-            prefsStore = SyncPreferencesStore.getInstance(app),
+            prefsStore = prefsStore,
             mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher), dispatcher),
             progressBus = progressBus,
             accountDataCleaner = cleaner,
@@ -363,6 +367,60 @@ class SettingsViewModelTest {
         vm.refreshSession()
 
         assertEquals("Firefox", vm.uiState.value.resolvedBrowserName)
+        vm.viewModelScope.cancel()
+        auth.dispose()
+    }
+
+    @Test
+    fun selectOAuthBrowserSwitchesBetweenOperaFirefoxAndTier2AndFallsBackWhenUninstalled() = runTest {
+        SyncPreferencesStore.getInstance(app).setPreferredOAuthBrowserPackage(null)
+        var installedBrowsers = listOf(
+            BrowserDescriptor(
+                NonChromeBrowserMatcher.OPERA_PACKAGE_NAME,
+                NonChromeBrowserMatcher.OPERA_SIGNATURE_SET,
+                "105.1",
+                true
+            ),
+            BrowserDescriptor(
+                Browsers.Firefox.PACKAGE_NAME,
+                Browsers.Firefox.SIGNATURE_SET,
+                "120.0",
+                true
+            ),
+            BrowserDescriptor(
+                "com.brave.browser",
+                setOf("brave-sig"),
+                "1.70",
+                true
+            )
+        )
+        val (vm, auth) = buildVm(browsersProvider = { installedBrowsers })
+
+        assertEquals(
+            listOf("Opera", "Firefox", "Brave"),
+            vm.uiState.value.availableBrowsers.map { it.displayName }
+        )
+        assertEquals("Opera", vm.uiState.value.resolvedBrowserName)
+        assertEquals(BrowserTrustLevel.VERIFIED_PINNED, vm.uiState.value.selectedBrowser?.trustLevel)
+
+        vm.selectOAuthBrowser(Browsers.Firefox.PACKAGE_NAME)
+        assertEquals("Firefox", vm.uiState.value.resolvedBrowserName)
+        assertEquals(
+            Browsers.Firefox.PACKAGE_NAME,
+            SyncPreferencesStore.getInstance(app).currentSettings().preferredOAuthBrowserPackage
+        )
+
+        vm.selectOAuthBrowser("com.brave.browser")
+        assertEquals("Brave", vm.uiState.value.resolvedBrowserName)
+        assertEquals(BrowserTrustLevel.UNPINNED_WARNING, vm.uiState.value.selectedBrowser?.trustLevel)
+
+        // Uninstall Brave -> falls back to Tier-1 Opera
+        installedBrowsers = installedBrowsers.filterNot { it.packageName == "com.brave.browser" }
+        vm.refreshSession()
+        assertEquals("Opera", vm.uiState.value.resolvedBrowserName)
+        assertEquals(BrowserTrustLevel.VERIFIED_PINNED, vm.uiState.value.selectedBrowser?.trustLevel)
+
+        SyncPreferencesStore.getInstance(app).setPreferredOAuthBrowserPackage(null)
         vm.viewModelScope.cancel()
         auth.dispose()
     }

@@ -202,9 +202,13 @@ class MainActivity : ComponentActivity() {
                         SettingsScreen(
                             uiState = settingsState,
                             onBack = { navController.popBackStack() },
-                            onLoginClick = {
+                            onSelectOAuthBrowser = settingsVm::selectOAuthBrowser,
+                            onLoginClick = { allowUnpinned, expectedPackageName ->
                                 coroutineScope.launch {
-                                    settingsVm.createAuthIntent()
+                                    settingsVm.createAuthIntent(
+                                        allowUnpinned = allowUnpinned,
+                                        expectedPackageName = expectedPackageName
+                                    )
                                         .onSuccess { authIntent ->
                                             runCatching { authLauncher.launch(authIntent) }
                                                 .onFailure { err ->

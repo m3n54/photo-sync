@@ -46,7 +46,14 @@ class AppContainer(context: Context) {
     private val database: SyncDatabase by lazy { SyncDatabase.getInstance(appContext) }
     private val prefsStore: SyncPreferencesStore by lazy { SyncPreferencesStore.getInstance(appContext) }
     private val authStore: AuthStore by lazy { EncryptedAuthStore(appContext) }
-    val authManager: GoogleAuthManager by lazy { GoogleAuthManager(appContext, authStore, httpClient) }
+    val authManager: GoogleAuthManager by lazy {
+        GoogleAuthManager(
+            context = appContext,
+            authStore = authStore,
+            httpClient = httpClient,
+            preferredBrowserPackageProvider = { prefsStore.currentSettings().preferredOAuthBrowserPackage }
+        )
+    }
     private val mediaRepo: MediaStoreRepository by lazy { MediaStoreRepository(appContext.contentResolver) }
     private val mediaCacheRepo: MediaCacheRepository by lazy { MediaCacheRepository(mediaRepo) }
     private val apiClient: PhotosApiClient by lazy { PhotosApiClient(httpClient, appContext.contentResolver) }

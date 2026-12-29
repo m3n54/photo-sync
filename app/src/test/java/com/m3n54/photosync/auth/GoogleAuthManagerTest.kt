@@ -7,6 +7,7 @@ import com.m3n54.photosync.InMemoryAuthStore
 import com.m3n54.photosync.LoopbackTokenEndpointPolicy
 import com.m3n54.photosync.buildTestIdToken
 import com.m3n54.photosync.domain.AuthExpiredException
+import com.m3n54.photosync.domain.BrowserTrustLevel
 import com.m3n54.photosync.domain.OAuthClientIdValidator
 import kotlinx.coroutines.test.runTest
 import net.openid.appauth.AuthState
@@ -16,6 +17,8 @@ import net.openid.appauth.AuthorizationResponse
 import net.openid.appauth.AuthorizationServiceConfiguration
 import net.openid.appauth.ResponseTypeValues
 import net.openid.appauth.TokenResponse
+import net.openid.appauth.browser.BrowserDescriptor
+import net.openid.appauth.browser.Browsers
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -622,6 +625,99 @@ class GoogleAuthManagerTest {
         }
         assertTrue(err != null)
         assertFalse(err!!.message.orEmpty().contains("Opera", ignoreCase = true))
+        manager.dispose()
+    }
+
+    @Test
+    fun refreshSessionPublishesAvailableBrowsersAndHonorsPreferredSelection() {
+        var preferredPkg: String? = null
+        val browsers = listOf(
+            BrowserDescriptor(
+                NonChromeBrowserMatcher.OPERA_PACKAGE_NAME,
+                NonChromeBrowserMatcher.OPERA_SIGNATURE_SET,
+                "105.1",
+                true
+            ),
+            BrowserDescriptor(
+                Browsers.Firefox.PACKAGE_NAME,
+                Browsers.Firefox.SIGNATURE_SET,
+                "120.0",
+                true
+            ),
+            BrowserDescriptor(
+                "com.brave.browser",
+                setOf("brave-test-sig"),
+                "1.70",
+                true
+            )
+        )
+        val manager = GoogleAuthManager(
+            context = context,
+            authStore = InMemoryAuthStore(),
+            httpClient = OkHttpClient(),
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy,
+            browsersProvider = { browsers },
+            preferredBrowserPackageProvider = { preferredPkg }
+        )
+
+        manager.refreshSession()
+        val initial = manager.authSession.value
+        assertEquals(
+            listOf(
+                NonChromeBrowserMatcher.OPERA_PACKAGE_NAME,
+                Browsers.Firefox.PACKAGE_NAME,
+                "com.brave.browser"
+            ),
+            initial.availableBrowsers.map { it.packageName }
+        )
+        assertEquals(NonChromeBrowserMatcher.OPERA_PACKAGE_NAME, initial.selectedBrowser?.packageName)
+        assertEquals("Opera", initial.resolvedBrowserName)
+        assertEquals(BrowserTrustLevel.VERIFIED_PINNED, initial.selectedBrowser?.trustLevel)
+
+        preferredPkg = Browsers.Firefox.PACKAGE_NAME
+        manager.refreshSession()
+        assertEquals(Browsers.Firefox.PACKAGE_NAME, manager.authSession.value.selectedBrowser?.packageName)
+        assertEquals("Firefox", manager.authSession.value.resolvedBrowserName)
+
+        preferredPkg = "com.brave.browser"
+        manager.refreshSession()
+        assertEquals("com.brave.browser", manager.authSession.value.selectedBrowser?.packageName)
+        assertEquals(BrowserTrustLevel.UNPINNED_WARNING, manager.authSession.value.selectedBrowser?.trustLevel)
+
+        manager.dispose()
+    }
+
+    @Test
+    fun createAuthIntentRejectsUnpinnedBrowserWithoutExplicitConfirmationAndRejectsPackageMismatch() {
+        val browsers = listOf(
+            BrowserDescriptor("com.brave.browser", setOf("brave-sig"), "1.70", true)
+        )
+        val manager = GoogleAuthManager(
+            context = context,
+            authStore = InMemoryAuthStore(),
+            httpClient = OkHttpClient(),
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy,
+            browsersProvider = { browsers },
+            preferredBrowserPackageProvider = { "com.brave.browser" },
+            clientIdProvider = { "123456-testclient.apps.googleusercontent.com" }
+        )
+
+        var threwUnconfirmed = false
+        try {
+            manager.createAuthIntent(allowUnpinned = false, expectedPackageName = "com.brave.browser")
+        } catch (ex: IllegalStateException) {
+            threwUnconfirmed = ex.message.orEmpty().contains("belum terverifikasi", ignoreCase = true)
+        }
+        assertTrue("Expected unpinned browser without confirmation to fail closed", threwUnconfirmed)
+
+        var threwMismatch = false
+        try {
+            manager.createAuthIntent(allowUnpinned = true, expectedPackageName = "com.opera.browser")
+        } catch (ex: IllegalStateException) {
+            threwMismatch = ex.message.orEmpty().contains("berubah", ignoreCase = true)
+        }
+        assertTrue("Expected mismatched expectedPackageName to fail closed", threwMismatch)
+
         manager.dispose()
     }
 }

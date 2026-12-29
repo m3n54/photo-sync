@@ -22,12 +22,25 @@
         tools:ignore="ScopedStorage" />
 
     <queries>
+        <package android:name="com.opera.browser" />
         <package android:name="org.mozilla.firefox" />
         <package android:name="com.sec.android.app.sbrowser" />
+        <package android:name="com.opera.gx" />
+        <package android:name="com.opera.mini.native" />
+        <package android:name="com.opera.touch" />
+        <package android:name="com.brave.browser" />
+        <package android:name="com.microsoft.emmx" />
+        <package android:name="com.vivaldi.browser" />
+        <package android:name="com.duckduckgo.mobile.android" />
+        <package android:name="org.mozilla.firefox_beta" />
+        <package android:name="org.mozilla.fenix" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <category android:name="android.intent.category.BROWSABLE" />
             <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
         </intent>
     </queries>
 

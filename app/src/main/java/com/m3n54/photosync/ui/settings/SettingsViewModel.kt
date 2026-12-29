@@ -17,6 +17,7 @@ import com.m3n54.photosync.data.remote.AppUpdateInfo
 import com.m3n54.photosync.data.remote.UpdateCheckResult
 import com.m3n54.photosync.data.remote.UpdateException
 import com.m3n54.photosync.data.update.ApkInstallerHelper
+import com.m3n54.photosync.domain.OAuthBrowserOption
 import com.m3n54.photosync.domain.OAuthClientIdValidator
 import com.m3n54.photosync.service.AccountDataCleaner
 import com.m3n54.photosync.service.AutoBackupScheduler
@@ -63,13 +64,17 @@ data class SettingsUiState(
     val clientId: String = BuildConfig.GOOGLE_CLIENT_ID,
     val isClientIdValid: Boolean = OAuthClientIdValidator.isValid(BuildConfig.GOOGLE_CLIENT_ID),
     val buildRedirectScheme: String = BuildConfig.OAUTH_REDIRECT_SCHEME,
-    val resolvedBrowserName: String? = null,
+    val availableBrowsers: List<OAuthBrowserOption> = emptyList(),
+    val selectedBrowser: OAuthBrowserOption? = null,
     val syncSettings: SyncSettings = SyncSettings(),
     val availableBuckets: List<String> = emptyList(),
     val statusMessage: String? = null,
     val currentVersionName: String = BuildConfig.VERSION_NAME,
     val updateState: AppUpdateState = AppUpdateState.Idle
-)
+) {
+    val resolvedBrowserName: String?
+        get() = selectedBrowser?.displayName
+}
 
 sealed interface SettingsEvent {
     data class LaunchInstallIntent(val intent: Intent) : SettingsEvent
@@ -133,7 +138,8 @@ class SettingsViewModel(
                     it.copy(
                         isSignedIn = session.isSignedIn,
                         email = session.email,
-                        resolvedBrowserName = session.resolvedBrowserName
+                        availableBrowsers = session.availableBrowsers,
+                        selectedBrowser = session.selectedBrowser
                     )
                 }
             }
@@ -162,8 +168,27 @@ class SettingsViewModel(
         }
     }
 
-    suspend fun createAuthIntent(): Result<Intent> = withContext(ioDispatcher) {
-        runCatching { authManager.createAuthIntent() }
+    fun selectOAuthBrowser(packageName: String) {
+        prefsStore.setPreferredOAuthBrowserPackage(packageName)
+        refreshSession()
+    }
+
+    suspend fun createAuthIntent(
+        allowUnpinned: Boolean = false,
+        expectedPackageName: String? = null
+    ): Result<Intent> = withContext(ioDispatcher) {
+        try {
+            Result.success(
+                authManager.createAuthIntent(
+                    allowUnpinned = allowUnpinned,
+                    expectedPackageName = expectedPackageName
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
     }
 
     fun onAuthCancelled() {
