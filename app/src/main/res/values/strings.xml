@@ -94,6 +94,14 @@
     <string name="settings_status_login_failed">Login gagal: %1$s</string>
     <string name="settings_status_auth_failed_fallback">Otentikasi gagal</string>
     <string name="settings_status_signed_out">Akun terputus dan riwayat sync lokal dibersihkan.</string>
+    <string name="settings_recover_title">Pulihkan Status Backup</string>
+    <string name="settings_recover_subtitle">Cocokkan foto di HP dengan foto yang pernah di-backup lewat aplikasi ini ke Google Photos (berdasarkan nama file, tipe, dan waktu). Yang cocok ditandai Tersimpan dan tidak diunggah ulang. Foto hasil pemulihan tidak masuk Free Up Space demi keamanan.</string>
+    <string name="settings_recover_button">Pulihkan dari Google Photos</string>
+    <string name="settings_recover_running">Memeriksa Google Photos…</string>
+    <string name="settings_status_recover_done">Pemulihan selesai: %1$d foto/video di HP ditandai Tersimpan (dari %2$d item di Google Photos).</string>
+    <string name="settings_status_recover_busy">Tidak bisa memulihkan saat backup sedang berjalan.</string>
+    <string name="settings_status_recover_auth">Sesi login kedaluwarsa. Login ulang lalu coba lagi.</string>
+    <string name="settings_status_recover_failed">Pemulihan gagal: %1$s</string>
     <string name="settings_status_autobackup_enabled">Auto-Backup terjadwal aktif.</string>
     <string name="settings_status_autobackup_disabled">Auto-Backup terjadwal dimatikan.</string>
     <string name="settings_status_autobackup_queued_wifi">Auto-backup diantrekan (menunggu Wi-Fi).</string>

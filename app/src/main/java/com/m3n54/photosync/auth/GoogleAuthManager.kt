@@ -248,19 +248,30 @@ class GoogleAuthManager(
                 expectedClientId = resp.request.clientId,
                 expectedNonce = resp.request.nonce
             )
-            val (previousSub, previousToken, hadPreviousAuthorized) = withContext(ioDispatcher) {
+            val previous = withContext(ioDispatcher) {
                 synchronized(stateLock) {
                     val prev = loadOrCacheStateLocked()
-                    Triple(
-                        authStore.loadAccountSub(),
-                        prev?.refreshToken ?: prev?.accessToken,
-                        prev?.isAuthorized == true
+                    PreviousSessionSnapshot(
+                        sub = authStore.loadAccountSub(),
+                        email = authStore.loadUserEmail(),
+                        token = prev?.refreshToken ?: prev?.accessToken,
+                        authorized = prev?.isAuthorized == true
                     )
                 }
             }
-            val hadPreviousSession = hadPreviousAuthorized || previousSub != null
-            val accountChanged = hadPreviousSession &&
-                (previousSub == null || previousSub != claims.sub)
+            val previousSub = previous.sub
+            val previousToken = previous.token
+            val hadPreviousSession = previous.authorized || previousSub != null
+            // Sessions saved before accountSub existed have no stored sub; fall back to a
+            // case-insensitive email match so re-login of the same account keeps local history.
+            val sameAccount = if (previousSub != null) {
+                previousSub == claims.sub
+            } else {
+                !previous.email.isNullOrBlank() &&
+                    !claims.email.isNullOrBlank() &&
+                    previous.email.equals(claims.email, ignoreCase = true)
+            }
+            val accountChanged = hadPreviousSession && !sameAccount
             val newTokenForRollback = tokenResponse.refreshToken ?: tokenResponse.accessToken
 
             withContext(NonCancellable + ioDispatcher) {
@@ -542,6 +553,13 @@ class GoogleAuthManager(
     }
 
     internal data class IdClaims(val sub: String, val email: String?)
+
+    private data class PreviousSessionSnapshot(
+        val sub: String?,
+        val email: String?,
+        val token: String?,
+        val authorized: Boolean
+    )
 
     private data class TokenRefreshSnapshot(
         val needsRefresh: Boolean,

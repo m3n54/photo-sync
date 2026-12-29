@@ -21,6 +21,7 @@ import com.m3n54.photosync.data.update.ApkInstallerHelper
 import com.m3n54.photosync.service.AccountDataCleaner
 import com.m3n54.photosync.service.AutoBackupWorker
 import com.m3n54.photosync.service.BackupForegroundService
+import com.m3n54.photosync.service.BackupHistoryRecovery
 import com.m3n54.photosync.service.BackupProgressBus
 import com.m3n54.photosync.service.BackupServiceRunner
 import com.m3n54.photosync.service.DefaultBackupServiceRunner
@@ -100,6 +101,16 @@ class AppContainer(context: Context) {
         )
     }
 
+    private val backupHistoryRecovery: BackupHistoryRecovery by lazy {
+        BackupHistoryRecovery(
+            tokenProvider = authManager,
+            apiClient = apiClient,
+            loadLocalMedia = { mediaRepo.loadAllMedia() },
+            syncItemDao = database.syncItemDao(),
+            progressBus = progressBus
+        )
+    }
+
     val viewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
@@ -137,6 +148,7 @@ class AppContainer(context: Context) {
                     progressBus = progressBus,
                     accountDataCleaner = accountDataCleaner,
                     appUpdateClient = appUpdateClient,
+                    historyRecovery = backupHistoryRecovery,
                     verifyDownloadedApk = { apkFile ->
                         ApkInstallerHelper.verifyDownloadedApk(appContext, apkFile)
                     }

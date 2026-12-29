@@ -53,6 +53,7 @@ fun SettingsScreen(
     onSelectOAuthBrowser: (String) -> Unit = {},
     onLoginClick: (allowUnpinned: Boolean, expectedPackageName: String?) -> Unit,
     onSignOut: () -> Unit,
+    onRecoverBackupHistory: () -> Unit = {},
     onToggleAutoBackup: (Boolean) -> Unit,
     onToggleWifiOnly: (Boolean) -> Unit,
     onToggleRequireCharging: (Boolean) -> Unit,
@@ -189,6 +190,26 @@ fun SettingsScreen(
                                 Text(stringResource(R.string.settings_btn_sign_out))
                             }
                         }
+                    }
+                }
+            }
+
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.settings_recover_title), style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        stringResource(R.string.settings_recover_subtitle),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedButton(
+                        onClick = onRecoverBackupHistory,
+                        enabled = uiState.isSignedIn && !uiState.isRecoveringHistory,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            if (uiState.isRecoveringHistory) stringResource(R.string.settings_recover_running)
+                            else stringResource(R.string.settings_recover_button)
+                        )
                     }
                 }
             }

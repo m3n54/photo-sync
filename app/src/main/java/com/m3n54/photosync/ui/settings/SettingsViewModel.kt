@@ -21,7 +21,9 @@ import com.m3n54.photosync.domain.OAuthBrowserOption
 import com.m3n54.photosync.domain.OAuthClientIdValidator
 import com.m3n54.photosync.service.AccountDataCleaner
 import com.m3n54.photosync.service.AutoBackupScheduler
+import com.m3n54.photosync.service.BackupHistoryRecovery
 import com.m3n54.photosync.service.BackupProgressBus
+import com.m3n54.photosync.service.BackupRecoveryResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
@@ -70,7 +72,8 @@ data class SettingsUiState(
     val availableBuckets: List<String> = emptyList(),
     val statusMessage: String? = null,
     val currentVersionName: String = BuildConfig.VERSION_NAME,
-    val updateState: AppUpdateState = AppUpdateState.Idle
+    val updateState: AppUpdateState = AppUpdateState.Idle,
+    val isRecoveringHistory: Boolean = false
 ) {
     val resolvedBrowserName: String?
         get() = selectedBrowser?.displayName
@@ -89,6 +92,7 @@ class SettingsViewModel(
     private val progressBus: BackupProgressBus,
     private val accountDataCleaner: AccountDataCleaner,
     private val appUpdateClient: AppUpdateClient? = null,
+    private val historyRecovery: BackupHistoryRecovery? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val verifyDownloadedApk: (File) -> Unit = { apkFile ->
         ApkInstallerHelper.verifyDownloadedApk(appContext, apkFile)
@@ -230,6 +234,7 @@ class SettingsViewModel(
                         if (outcome.accountChanged) {
                             authManager.revokeTokenBestEffort(outcome.previousTokenToRevoke)
                         }
+                        runBackupHistoryRecovery(manual = false)
                     }
                     .onFailure { err ->
                         val safeMsg = err.message?.take(120)
@@ -242,6 +247,59 @@ class SettingsViewModel(
                     }
             }
         }
+    }
+
+    fun recoverBackupHistory() {
+        runBackupHistoryRecovery(manual = true)
+    }
+
+    private fun runBackupHistoryRecovery(manual: Boolean) {
+        val recovery = historyRecovery ?: return
+        if (_uiState.value.isRecoveringHistory) return
+        _uiState.update {
+            it.copy(isRecoveringHistory = true, statusMessage = if (manual) null else it.statusMessage)
+        }
+        viewModelScope.launch {
+            val result = try {
+                recovery.recover()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                BackupRecoveryResult.Failed(err.message)
+            }
+            _uiState.update { state ->
+                state.copy(
+                    isRecoveringHistory = false,
+                    statusMessage = recoveryMessage(result, manual) ?: state.statusMessage
+                )
+            }
+        }
+    }
+
+    private fun recoveryMessage(result: BackupRecoveryResult, manual: Boolean): String? = when (result) {
+        is BackupRecoveryResult.Recovered ->
+            if (manual || result.recoveredCount > 0) {
+                appContext.getString(
+                    R.string.settings_status_recover_done,
+                    result.recoveredCount,
+                    result.remoteCount
+                )
+            } else {
+                null
+            }
+        BackupRecoveryResult.Busy ->
+            if (manual) appContext.getString(R.string.settings_status_recover_busy) else null
+        BackupRecoveryResult.AuthRequired ->
+            if (manual) appContext.getString(R.string.settings_status_recover_auth) else null
+        is BackupRecoveryResult.Failed ->
+            if (manual) {
+                appContext.getString(
+                    R.string.settings_status_recover_failed,
+                    result.message?.take(120) ?: appContext.getString(R.string.settings_status_auth_failed_fallback)
+                )
+            } else {
+                null
+            }
     }
 
     fun signOut() {

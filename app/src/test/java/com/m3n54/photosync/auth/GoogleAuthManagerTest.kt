@@ -601,6 +601,69 @@ class GoogleAuthManagerTest {
     }
 
     @Test
+    fun reLoginWithSameEmailAndMissingStoredSubKeepsLocalHistoryButDifferentEmailWipes() = runTest {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val serviceConfig = AuthorizationServiceConfiguration(
+            Uri.parse("$baseUrl/auth"),
+            Uri.parse("$baseUrl/token")
+        )
+        fun intentFor(code: String, sub: String, email: String): android.content.Intent {
+            val req = AuthorizationRequest.Builder(
+                serviceConfig,
+                "123-abc.apps.googleusercontent.com",
+                ResponseTypeValues.CODE,
+                Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect")
+            ).build()
+            val resp = AuthorizationResponse.Builder(req).setAuthorizationCode(code).build()
+            val idToken = buildTestIdToken(
+                sub = sub,
+                email = email,
+                aud = "123-abc.apps.googleusercontent.com",
+                nonce = req.nonce
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Content-Type", "application/json")
+                    .setBody(
+                        """{"access_token":"at-$code","refresh_token":"rt-$code","token_type":"Bearer","expires_in":3600,"id_token":"$idToken"}"""
+                    )
+            )
+            return resp.toIntent()
+        }
+
+        val store = seedSignedInStore(baseUrl) // email user@example.com, sub-123
+        store.saveAccountSub(null) // session saved by an older version without a stored sub
+        val manager = GoogleAuthManager(
+            context = context,
+            authStore = store,
+            httpClient = OkHttpClient(),
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+        var wipeCalls = 0
+
+        val same = manager.handleAuthResponse(intentFor("c1", "sub-123", "USER@example.com")) {
+            wipeCalls++
+            true
+        }
+        assertTrue(same.isSuccess)
+        assertEquals(false, same.getOrThrow().accountChanged)
+        assertEquals(0, wipeCalls)
+        assertEquals("sub-123", store.loadAccountSub())
+
+        store.saveAccountSub(null)
+        val other = manager.handleAuthResponse(intentFor("c2", "sub-999", "other@example.com")) {
+            wipeCalls++
+            true
+        }
+        assertTrue(other.isSuccess)
+        assertEquals(true, other.getOrThrow().accountChanged)
+        assertEquals(1, wipeCalls)
+        manager.dispose()
+    }
+
+    @Test
     fun authExpiryErrorMessageDoesNotDirectUserToBlockedOperaBrowser() = runTest {
         val baseUrl = server.url("/").toString().trimEnd('/')
         server.enqueue(

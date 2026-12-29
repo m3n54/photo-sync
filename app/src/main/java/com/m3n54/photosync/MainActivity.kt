@@ -240,6 +240,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onSignOut = settingsVm::signOut,
+                            onRecoverBackupHistory = settingsVm::recoverBackupHistory,
                             onToggleAutoBackup = settingsVm::setAutoBackupEnabled,
                             onToggleWifiOnly = settingsVm::setWifiOnly,
                             onToggleRequireCharging = settingsVm::setRequireCharging,

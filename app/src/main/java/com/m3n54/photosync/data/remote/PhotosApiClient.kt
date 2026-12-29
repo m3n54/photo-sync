@@ -11,6 +11,7 @@ import com.m3n54.photosync.domain.BatchUploadItem
 import com.m3n54.photosync.domain.HttpApiException
 import com.m3n54.photosync.domain.PhotosRemoteGateway
 import com.m3n54.photosync.domain.RemoteAlbumInfo
+import com.m3n54.photosync.domain.RemoteMediaInfo
 import com.m3n54.photosync.domain.TransientApiException
 import com.m3n54.photosync.domain.UploadResult
 import kotlinx.coroutines.CoroutineDispatcher
@@ -366,6 +367,49 @@ class PhotosApiClient(
         all
     }
 
+    override suspend fun listAppMediaItems(accessToken: String): List<RemoteMediaInfo> = withContext(ioDispatcher) {
+        val all = mutableListOf<RemoteMediaInfo>()
+        var pageToken: String? = null
+        val seenTokens = mutableSetOf<String>()
+        var pages = 0
+
+        do {
+            currentCoroutineContext().ensureActive()
+            val urlBuilder = StringBuilder("$baseUrl/v1/mediaItems?pageSize=100")
+            if (!pageToken.isNullOrBlank()) {
+                if (!seenTokens.add(pageToken)) break
+                urlBuilder.append("&pageToken=").append(Uri.encode(pageToken))
+            }
+            val request = Request.Builder()
+                .url(urlBuilder.toString())
+                .header("Authorization", "Bearer $accessToken")
+                .get()
+                .build()
+
+            val parsed = apiHttpClient.newCall(request).awaitResponse().use { resp ->
+                ensureSuccess(resp, "List media items")
+                val raw = resp.body?.string().orEmpty()
+                json.decodeFromString<ListMediaItemsResponse>(raw)
+            }
+            for (item in parsed.mediaItems) {
+                val id = item.id.trim().takeIf { it.isNotEmpty() } ?: continue
+                val name = item.filename?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val mime = item.mimeType?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val created = parseCreationTimeMillis(item.mediaMetadata?.creationTime) ?: continue
+                all.add(RemoteMediaInfo(id = id, fileName = name, mimeType = mime, creationTimeMillis = created))
+            }
+            pageToken = parsed.nextPageToken
+            pages++
+        } while (!pageToken.isNullOrBlank() && pages < MAX_MEDIA_PAGES)
+
+        all
+    }
+
+    private fun parseCreationTimeMillis(raw: String?): Long? {
+        val value = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return runCatching { java.time.Instant.parse(value).toEpochMilli() }.getOrNull()
+    }
+
     override suspend fun createAlbum(accessToken: String, title: String): RemoteAlbumInfo = withContext(ioDispatcher) {
         val payload = json.encodeToString(CreateAlbumRequest(NewAlbumPayload(title)))
         val request = Request.Builder()
@@ -478,6 +522,7 @@ class PhotosApiClient(
         const val DEFAULT_CHUNK_SIZE_BYTES = 8L * 1024L * 1024L
         const val MAX_SESSION_QUERY_RETRIES = 3
         const val MAX_ALBUM_PAGES = 100
+        const val MAX_MEDIA_PAGES = 2_000
         const val MAX_ERROR_PEEK_BYTES = 512L
         const val MAX_ERROR_CHARS = 240
         val MIME_REGEX = Regex("^[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+$")

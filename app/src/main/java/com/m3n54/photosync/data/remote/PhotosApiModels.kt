@@ -72,3 +72,22 @@ data class ApiStatus(
 data class CreatedMediaItem(
     val id: String
 )
+
+@Serializable
+data class ListMediaItemsResponse(
+    val mediaItems: List<RemoteMediaItemDto> = emptyList(),
+    val nextPageToken: String? = null
+)
+
+@Serializable
+data class RemoteMediaItemDto(
+    val id: String = "",
+    val filename: String? = null,
+    val mimeType: String? = null,
+    val mediaMetadata: RemoteMediaMetadataDto? = null
+)
+
+@Serializable
+data class RemoteMediaMetadataDto(
+    val creationTime: String? = null
+)

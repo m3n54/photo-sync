@@ -14,6 +14,13 @@ data class RemoteAlbumInfo(
     val title: String?
 )
 
+data class RemoteMediaInfo(
+    val id: String,
+    val fileName: String,
+    val mimeType: String,
+    val creationTimeMillis: Long
+)
+
 data class BatchUploadItem(
     val fileName: String,
     val uploadToken: String
@@ -39,6 +46,13 @@ interface PhotosRemoteGateway {
     suspend fun listAppAlbums(accessToken: String): List<RemoteAlbumInfo>
 
     suspend fun createAlbum(accessToken: String, title: String): RemoteAlbumInfo
+
+    /**
+     * Lists every media item previously created by this app (scope `photoslibrary.readonly.appcreateddata`).
+     * Used to rebuild local backup status after local history is lost.
+     */
+    suspend fun listAppMediaItems(accessToken: String): List<RemoteMediaInfo> =
+        throw UnsupportedOperationException("listAppMediaItems tidak didukung oleh gateway ini")
 
     suspend fun batchCreateMediaItems(
         accessToken: String,
