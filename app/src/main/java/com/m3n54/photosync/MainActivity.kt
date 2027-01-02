@@ -28,10 +28,13 @@ import com.m3n54.photosync.ui.gallery.GalleryScreen
 import com.m3n54.photosync.ui.gallery.GalleryViewModel
 import com.m3n54.photosync.ui.navigation.GalleryRoute
 import com.m3n54.photosync.ui.navigation.SettingsRoute
+import com.m3n54.photosync.ui.navigation.StorageRoute
 import com.m3n54.photosync.ui.navigation.ViewerRoute
 import com.m3n54.photosync.ui.settings.SettingsEvent
 import com.m3n54.photosync.ui.settings.SettingsScreen
 import com.m3n54.photosync.ui.settings.SettingsViewModel
+import com.m3n54.photosync.ui.storage.StorageManagerScreen
+import com.m3n54.photosync.ui.storage.StorageManagerViewModel
 import com.m3n54.photosync.ui.theme.PhotoSyncTheme
 import com.m3n54.photosync.ui.viewer.MediaViewerScreen
 import kotlinx.coroutines.launch
@@ -54,8 +57,13 @@ class MainActivity : ComponentActivity() {
                 val permissionLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
                 ) {
-                    hasMediaPermission = MediaPermissionsHelper.hasMediaPermissions(this)
+                    val granted = MediaPermissionsHelper.hasMediaPermissions(this)
+                    hasMediaPermission = granted
                     galleryVm.setPartialAccess(MediaPermissionsHelper.hasPartialMediaPermission(this))
+                    if (granted) {
+                        galleryVm.refreshGallery()
+                        container.triggerPendingRecoveryAfterPermission()
+                    }
                 }
 
                 val deleteLauncher = rememberLauncherForActivityResult(
@@ -107,10 +115,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(Unit) {
-                    galleryVm.refreshAuthSession()
-                }
-
                 LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
                     galleryVm.reconcileOrphanedPendingDelete()
                     val granted = MediaPermissionsHelper.hasMediaPermissions(this@MainActivity)
@@ -118,6 +122,9 @@ class MainActivity : ComponentActivity() {
                     galleryVm.setPartialAccess(MediaPermissionsHelper.hasPartialMediaPermission(this@MainActivity))
                     if (granted) {
                         galleryVm.refreshGallery()
+                        container.triggerPendingRecoveryAfterPermission()
+                    } else {
+                        container.trimMediaCacheIfUnused(forceClear = true)
                     }
                 }
 
@@ -140,7 +147,11 @@ class MainActivity : ComponentActivity() {
                             onSelectBucket = galleryVm::selectBucket,
                             onToggleSelect = galleryVm::toggleSelection,
                             onClearSelection = galleryVm::clearSelection,
-                            onOpenViewer = { item -> navController.navigate(ViewerRoute(item.mediaStoreId)) },
+                            onOpenViewer = { item ->
+                                navController.navigate(ViewerRoute(item.mediaStoreId)) {
+                                    launchSingleTop = true
+                                }
+                            },
                             onRefreshAlbums = galleryVm::refreshAvailableAlbums,
                             onStartBackup = { ids, albumTarget ->
                                 galleryVm.startBackup(
@@ -153,7 +164,77 @@ class MainActivity : ComponentActivity() {
                             onFreeUpSpace = galleryVm::startFreeUp,
                             onDismissBackupSummary = galleryVm::dismissBackupSummary,
                             onSetGridColumns = galleryVm::setGalleryGridColumns,
-                            onOpenSettings = { navController.navigate(SettingsRoute) }
+                            onOpenStorageManager = {
+                                navController.navigate(StorageRoute) {
+                                    launchSingleTop = true
+                                }
+                            },
+                            onOpenSettings = {
+                                navController.navigate(SettingsRoute) {
+                                    launchSingleTop = true
+                                }
+                            }
+                        )
+                    }
+                    composable<StorageRoute> {
+                        val storageVm: StorageManagerViewModel = viewModel(factory = container.viewModelFactory)
+                        val storageState by storageVm.uiState.collectAsStateWithLifecycle()
+                        val isSignedIn by galleryVm.isSignedIn.collectAsStateWithLifecycle()
+                        val isSyncRunning by galleryVm.isSyncRunning.collectAsStateWithLifecycle()
+                        val isFreeUpInProgress by galleryVm.isFreeUpInProgress.collectAsStateWithLifecycle()
+                        val isRecoveringHistory by galleryVm.isRecoveringHistory.collectAsStateWithLifecycle()
+                        StorageManagerScreen(
+                            uiState = storageState,
+                            syncProgressFlow = galleryVm.syncProgress,
+                            albumPickerStateFlow = galleryVm.albumPickerState,
+                            isSignedIn = isSignedIn,
+                            hasPermission = hasMediaPermission,
+                            isSyncRunning = isSyncRunning,
+                            isFreeUpInProgress = isFreeUpInProgress,
+                            isRecoveringHistory = isRecoveringHistory,
+                            onRequestPermission = {
+                                permissionLauncher.launch(MediaPermissionsHelper.requiredPermissions())
+                            },
+                            onOpenAppSettings = {
+                                startActivity(MediaPermissionsHelper.createAppSettingsIntent(this@MainActivity))
+                            },
+                            onBack = { navController.popBackStack() },
+                            onRefresh = storageVm::refreshMedia,
+                            onSelectTab = storageVm::selectTab,
+                            onSetFolderSortMode = storageVm::setFolderSortMode,
+                            onSetLargeMediaPreset = storageVm::setLargeMediaPreset,
+                            onSetLargeVideosOnly = storageVm::setLargeVideosOnly,
+                            onStartDuplicateScan = storageVm::startDuplicateScan,
+                            onCancelDuplicateScan = storageVm::cancelDuplicateScan,
+                            onOpenFolderInGallery = { bucket ->
+                                galleryVm.selectBucket(bucket)
+                                navController.popBackStack()
+                            },
+                            onOpenViewer = { item ->
+                                galleryVm.ensureItemVisibleInGallery(item.mediaStoreId)
+                                navController.navigate(ViewerRoute(item.mediaStoreId)) {
+                                    launchSingleTop = true
+                                }
+                            },
+                            onRefreshAlbums = galleryVm::refreshAvailableAlbums,
+                            onStartBackup = { ids, albumTarget ->
+                                galleryVm.startBackup(
+                                    ids = ids,
+                                    albumTarget = albumTarget,
+                                    clearCurrentSelection = false
+                                )
+                            },
+                            onStopBackup = galleryVm::stopBackup,
+                            onFreeUpSpace = { items ->
+                                storageVm.prepareForFreeUp(items) { prepared ->
+                                    galleryVm.startFreeUp(prepared)
+                                }
+                            },
+                            onOpenSettings = {
+                                navController.navigate(SettingsRoute) {
+                                    launchSingleTop = true
+                                }
+                            }
                         )
                     }
                     composable<ViewerRoute> { entry ->
@@ -167,13 +248,17 @@ class MainActivity : ComponentActivity() {
                             albumPickerStateFlow = galleryVm.albumPickerState,
                             isSignedIn = isSignedIn,
                             isSyncRunning = isSyncRunning,
-                            isFreeUpInProgress = galleryState.isFreeUpInProgress,
+                            isFreeUpInProgress = galleryState.isFreeUpInProgress || galleryState.isRecoveringHistory,
                             onBack = { navController.popBackStack() },
                             onRefreshAlbums = galleryVm::refreshAvailableAlbums,
                             onBackupSingle = { id, albumTarget ->
                                 galleryVm.startBackup(listOf(id), albumTarget = albumTarget)
                             },
-                            onRequireSignIn = { navController.navigate(SettingsRoute) },
+                            onRequireSignIn = {
+                                navController.navigate(SettingsRoute) {
+                                    launchSingleTop = true
+                                }
+                            },
                             onDeleteSingle = { item -> galleryVm.startFreeUp(listOf(item)) }
                         )
                     }

@@ -36,7 +36,8 @@ class PhotosApiClientTest {
             httpClient = OkHttpClient(),
             contentResolver = context.contentResolver,
             baseUrl = server.url("/").toString().trimEnd('/'),
-            chunkSizeBytes = 4L
+            chunkSizeBytes = 4L,
+            chunkRetryBaseDelayMs = 0L
         )
     }
 
@@ -386,5 +387,60 @@ class PhotosApiClientTest {
         }
         assertTrue(expiredFailed)
         assertEquals(4, server.requestCount) // +2 (start + 410 chunk), no query
+    }
+
+    @Test
+    fun retriesTransientQueryUploadStatusFailureWithoutRestartingFromZero() = runTest {
+        val sampleFile = File(context.cacheDir, "query_retry.bin").apply {
+            writeBytes("ABCDEFGH".toByteArray()) // 8 bytes, chunk=4
+        }
+        val base = server.url("/").toString().trimEnd('/')
+
+        // 1. start session
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-URL", "$base/up/session-qretry")
+                .addHeader("X-Goog-Upload-Chunk-Granularity", "4")
+        )
+        // 2. chunk 0..3 succeeds -> 308
+        server.enqueue(MockResponse().setResponseCode(308).addHeader("X-Goog-Upload-Size-Received", "4"))
+        // 3. chunk 4..7 hits transient 503
+        server.enqueue(MockResponse().setResponseCode(503).setBody("blip"))
+        // 4. first query also hits transient 503
+        server.enqueue(MockResponse().setResponseCode(503).setBody("query blip"))
+        // 5. retried query succeeds -> offset 4
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .addHeader("X-Goog-Upload-Status", "active")
+                .addHeader("X-Goog-Upload-Size-Received", "4")
+        )
+        // 6. resumed final chunk 4..7 succeeds -> 200
+        server.enqueue(MockResponse().setResponseCode(200).setBody("token-after-query-retry"))
+
+        val result = client.uploadResumable(
+            accessToken = "tok",
+            contentUri = Uri.fromFile(sampleFile),
+            fileName = "qretry.jpg",
+            mimeType = "image/jpeg",
+            sizeBytes = 8L
+        )
+        assertEquals("token-after-query-retry", result.uploadToken)
+    }
+
+    @Test
+    fun acceptsApiStatusCodeZeroWithEmptyMessage() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"newMediaItemResults":[{"uploadToken":"tok-1","status":{"code":0,"message":""},"mediaItem":{"id":"media-1"}}]}"""
+            )
+        )
+        val results = client.batchCreateMediaItems(
+            accessToken = "access-tok",
+            albumId = null,
+            items = listOf(BatchUploadItem("IMG_1.jpg", "tok-1"))
+        )
+        assertEquals(1, results.size)
+        assertTrue(results[0].success)
+        assertEquals("media-1", results[0].mediaItemId)
     }
 }

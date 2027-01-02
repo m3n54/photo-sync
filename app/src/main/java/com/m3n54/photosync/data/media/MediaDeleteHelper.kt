@@ -38,6 +38,12 @@ object MediaDeleteHelper {
         MediaStore.createDeleteRequest(contentResolver, uris).intentSender
     }
 
+    private const val LEGACY_TOCTOU_WHERE =
+        "${MediaStore.MediaColumns.SIZE} = ? AND ${MediaStore.MediaColumns.DATE_MODIFIED} = ?"
+
+    private fun toctouSelectionArgs(item: LocalMediaItem): Array<String> =
+        arrayOf(item.sizeBytes.toString(), item.dateModifiedSec.toString())
+
     suspend fun deleteLegacy(
         contentResolver: ContentResolver,
         items: List<LocalMediaItem>
@@ -47,7 +53,7 @@ object MediaDeleteHelper {
 
         for (item in items) {
             try {
-                if (contentResolver.delete(item.contentUri, null, null) > 0) {
+                if (contentResolver.delete(item.contentUri, LEGACY_TOCTOU_WHERE, toctouSelectionArgs(item)) > 0) {
                     deletedIds.add(item.mediaStoreId)
                 }
             } catch (sec: SecurityException) {
@@ -66,8 +72,12 @@ object MediaDeleteHelper {
         DeleteLegacyResult(deletedIds = deletedIds, recoverableItems = recoverable)
     }
 
-    suspend fun deleteSingleLegacyUri(contentResolver: ContentResolver, uri: Uri): Boolean =
-        withContext(Dispatchers.IO) {
-            runCatching { contentResolver.delete(uri, null, null) > 0 }.getOrDefault(false)
-        }
+    suspend fun deleteSingleLegacyUri(
+        contentResolver: ContentResolver,
+        item: LocalMediaItem
+    ): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            contentResolver.delete(item.contentUri, LEGACY_TOCTOU_WHERE, toctouSelectionArgs(item)) > 0
+        }.getOrDefault(false)
+    }
 }

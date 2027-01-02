@@ -26,6 +26,7 @@ import com.m3n54.photosync.service.BackupProgressBus
 import com.m3n54.photosync.service.BackupRecoveryResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -73,7 +74,8 @@ data class SettingsUiState(
     val statusMessage: String? = null,
     val currentVersionName: String = BuildConfig.VERSION_NAME,
     val updateState: AppUpdateState = AppUpdateState.Idle,
-    val isRecoveringHistory: Boolean = false
+    val isRecoveringHistory: Boolean = false,
+    val isAuthTransitionInProgress: Boolean = false
 ) {
     val resolvedBrowserName: String?
         get() = selectedBrowser?.displayName
@@ -93,6 +95,7 @@ class SettingsViewModel(
     private val accountDataCleaner: AccountDataCleaner,
     private val appUpdateClient: AppUpdateClient? = null,
     private val historyRecovery: BackupHistoryRecovery? = null,
+    private val recoveryScope: CoroutineScope? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val verifyDownloadedApk: (File) -> Unit = { apkFile ->
         ApkInstallerHelper.verifyDownloadedApk(appContext, apkFile)
@@ -109,7 +112,10 @@ class SettingsViewModel(
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
-        SettingsUiState(syncSettings = prefsStore.currentSettings())
+        SettingsUiState(
+            syncSettings = prefsStore.currentSettings(),
+            isRecoveringHistory = historyRecovery?.isRecovering?.value == true
+        )
     )
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
@@ -119,6 +125,7 @@ class SettingsViewModel(
     @Volatile
     private var downloadJob: Job? = null
     private val downloadGeneration = AtomicLong(0L)
+    private var lastObservedRecoveryEventId: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -127,7 +134,7 @@ class SettingsViewModel(
             }
             if (authStore.consumeRecoveryFlag()) {
                 withContext(NonCancellable + ioDispatcher) {
-                    accountDataCleaner.wipeAccountData(stopActiveSync = true)
+                    accountDataCleaner.ensureStartupClean()
                 }
                 _uiState.update {
                     it.copy(
@@ -161,6 +168,25 @@ class SettingsViewModel(
                 .collect { buckets ->
                     _uiState.update { it.copy(availableBuckets = buckets) }
                 }
+        }
+        historyRecovery?.let { recovery ->
+            viewModelScope.launch {
+                recovery.isRecovering.collect { running ->
+                    _uiState.update { it.copy(isRecoveringHistory = running) }
+                }
+            }
+            viewModelScope.launch {
+                recovery.lastEvent.collect { event ->
+                    if (event != null && event.id != lastObservedRecoveryEventId) {
+                        lastObservedRecoveryEventId = event.id
+                        val message = recoveryMessage(event.result, event.manual)
+                        if (message != null) {
+                            _uiState.update { it.copy(statusMessage = message) }
+                        }
+                        recovery.clearLastEvent(event.id)
+                    }
+                }
+            }
         }
     }
 
@@ -205,46 +231,54 @@ class SettingsViewModel(
     }
 
     fun handleAuthResponse(intent: Intent) {
+        if (_uiState.value.isAuthTransitionInProgress) return
+        _uiState.update { it.copy(isAuthTransitionInProgress = true) }
         viewModelScope.launch {
-            withContext(NonCancellable) {
-                authManager.handleAuthResponse(
-                    intent = intent,
-                    onBeforePublishAccountSwitch = {
-                        accountDataCleaner.wipeAccountData(stopActiveSync = true)
-                    }
-                )
-                    .onSuccess { outcome ->
-                        if (!outcome.accountChanged) {
-                            progressBus.clearSummary()
+            try {
+                withContext(NonCancellable) {
+                    authManager.handleAuthResponse(
+                        intent = intent,
+                        onBeforePublishAccountSwitch = {
+                            accountDataCleaner.wipeAccountData(stopActiveSync = true)
                         }
-                        val currentSettings = prefsStore.currentSettings()
-                        if (currentSettings.autoBackupEnabled) {
-                            withContext(ioDispatcher) {
-                                AutoBackupScheduler.syncSchedule(appContext, currentSettings)
+                    )
+                        .onSuccess { outcome ->
+                            if (!outcome.accountChanged) {
+                                progressBus.clearSummary()
+                            } else {
+                                historyRecovery?.clearLastEvent()
+                            }
+                            val currentSettings = prefsStore.currentSettings()
+                            if (currentSettings.autoBackupEnabled) {
+                                withContext(ioDispatcher) {
+                                    AutoBackupScheduler.syncSchedule(appContext, currentSettings)
+                                }
+                            }
+                            val displayAccount = outcome.email
+                                ?: appContext.getString(R.string.settings_status_login_connected_fallback)
+                            val msg = if (outcome.accountChanged) {
+                                appContext.getString(R.string.settings_status_login_success_switched, displayAccount)
+                            } else {
+                                appContext.getString(R.string.settings_status_login_success, displayAccount)
+                            }
+                            _uiState.update { it.copy(statusMessage = msg) }
+                            if (outcome.accountChanged) {
+                                authManager.revokeTokenBestEffort(outcome.previousTokenToRevoke)
+                            }
+                            runBackupHistoryRecovery(manual = false)
+                        }
+                        .onFailure { err ->
+                            val safeMsg = err.message?.take(120)
+                                ?: appContext.getString(R.string.settings_status_auth_failed_fallback)
+                            _uiState.update {
+                                it.copy(
+                                    statusMessage = appContext.getString(R.string.settings_status_login_failed, safeMsg)
+                                )
                             }
                         }
-                        val displayAccount = outcome.email
-                            ?: appContext.getString(R.string.settings_status_login_connected_fallback)
-                        val msg = if (outcome.accountChanged) {
-                            appContext.getString(R.string.settings_status_login_success_switched, displayAccount)
-                        } else {
-                            appContext.getString(R.string.settings_status_login_success, displayAccount)
-                        }
-                        _uiState.update { it.copy(statusMessage = msg) }
-                        if (outcome.accountChanged) {
-                            authManager.revokeTokenBestEffort(outcome.previousTokenToRevoke)
-                        }
-                        runBackupHistoryRecovery(manual = false)
-                    }
-                    .onFailure { err ->
-                        val safeMsg = err.message?.take(120)
-                            ?: appContext.getString(R.string.settings_status_auth_failed_fallback)
-                        _uiState.update {
-                            it.copy(
-                                statusMessage = appContext.getString(R.string.settings_status_login_failed, safeMsg)
-                            )
-                        }
-                    }
+                }
+            } finally {
+                _uiState.update { it.copy(isAuthTransitionInProgress = false) }
             }
         }
     }
@@ -255,24 +289,14 @@ class SettingsViewModel(
 
     private fun runBackupHistoryRecovery(manual: Boolean) {
         val recovery = historyRecovery ?: return
-        if (_uiState.value.isRecoveringHistory) return
-        _uiState.update {
-            it.copy(isRecoveringHistory = true, statusMessage = if (manual) null else it.statusMessage)
+        if (_uiState.value.isRecoveringHistory || recovery.isRecovering.value) return
+        if (manual) {
+            _uiState.update { it.copy(statusMessage = null) }
         }
-        viewModelScope.launch {
-            val result = try {
-                recovery.recover()
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (err: Exception) {
-                BackupRecoveryResult.Failed(err.message)
-            }
-            _uiState.update { state ->
-                state.copy(
-                    isRecoveringHistory = false,
-                    statusMessage = recoveryMessage(result, manual) ?: state.statusMessage
-                )
-            }
+        val targetScope = recoveryScope ?: viewModelScope
+        val launched = recovery.launchRecovery(scope = targetScope, manual = manual)
+        if (launched) {
+            _uiState.update { it.copy(isRecoveringHistory = true) }
         }
     }
 
@@ -282,6 +306,7 @@ class SettingsViewModel(
                 appContext.getString(
                     R.string.settings_status_recover_done,
                     result.recoveredCount,
+                    result.freeUpReadyCount,
                     result.remoteCount
                 )
             } else {
@@ -303,16 +328,33 @@ class SettingsViewModel(
     }
 
     fun signOut() {
+        if (_uiState.value.isAuthTransitionInProgress) return
+        _uiState.update { it.copy(isAuthTransitionInProgress = true) }
+        historyRecovery?.clearPendingRecoveryAfterPermission()
+        historyRecovery?.clearLastEvent()
         viewModelScope.launch {
-            val tokenToRevoke = withContext(NonCancellable + ioDispatcher) {
-                val token = authManager.clearLocalAuthForSignOut()
-                accountDataCleaner.wipeAccountData(stopActiveSync = true)
-                token
+            try {
+                val (tokenToRevoke, wipedCleanly) = withContext(NonCancellable + ioDispatcher) {
+                    val token = authManager.clearLocalAuthForSignOut()
+                    val wiped = accountDataCleaner.wipeAccountData(stopActiveSync = true)
+                    token to wiped
+                }
+                _uiState.update {
+                    it.copy(statusMessage = appContext.getString(R.string.settings_status_signed_out))
+                }
+                if (!wipedCleanly) {
+                    (recoveryScope ?: viewModelScope).launch(ioDispatcher) {
+                        if (progressBus.awaitIdle(15_000L) && !authManager.isSignedIn()) {
+                            runCatching { accountDataCleaner.wipeAccountData(stopActiveSync = false) }
+                        }
+                    }
+                }
+                withContext(NonCancellable) {
+                    authManager.revokeTokenBestEffort(tokenToRevoke)
+                }
+            } finally {
+                _uiState.update { it.copy(isAuthTransitionInProgress = false) }
             }
-            _uiState.update {
-                it.copy(statusMessage = appContext.getString(R.string.settings_status_signed_out))
-            }
-            authManager.revokeTokenBestEffort(tokenToRevoke)
         }
     }
 
@@ -335,6 +377,7 @@ class SettingsViewModel(
     fun setWifiOnly(wifiOnly: Boolean) {
         prefsStore.setWifiOnly(wifiOnly)
         val settings = prefsStore.currentSettings()
+        if (!settings.autoBackupEnabled) return
         viewModelScope.launch(ioDispatcher) {
             AutoBackupScheduler.syncSchedule(appContext, settings)
         }
@@ -343,6 +386,7 @@ class SettingsViewModel(
     fun setRequireCharging(requireCharging: Boolean) {
         prefsStore.setRequireCharging(requireCharging)
         val settings = prefsStore.currentSettings()
+        if (!settings.autoBackupEnabled) return
         viewModelScope.launch(ioDispatcher) {
             AutoBackupScheduler.syncSchedule(appContext, settings)
         }
@@ -351,6 +395,7 @@ class SettingsViewModel(
     fun setIntervalHours(hours: Long) {
         prefsStore.setIntervalHours(hours)
         val settings = prefsStore.currentSettings()
+        if (!settings.autoBackupEnabled) return
         viewModelScope.launch(ioDispatcher) {
             AutoBackupScheduler.syncSchedule(appContext, settings)
         }
@@ -446,8 +491,10 @@ class SettingsViewModel(
 
         _uiState.update { it.copy(updateState = AppUpdateState.Downloading(info, 0)) }
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            val destination = ApkInstallerHelper.targetApkFile(appContext)
             try {
+                val destination = withContext(ioDispatcher) {
+                    ApkInstallerHelper.targetApkFile(appContext)
+                }
                 val apkFile = client.downloadApk(
                     info = info,
                     destinationFile = destination,

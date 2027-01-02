@@ -1,6 +1,7 @@
 package com.m3n54.photosync.data.remote
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonPrimitive
 
 @Serializable
 data class RemoteAlbum(
@@ -63,7 +64,7 @@ data class ApiStatus(
         val codeOk = code == null || code == 0
         val messageOk = message.equals("Success", ignoreCase = true) ||
             message.equals("OK", ignoreCase = true)
-        if (code == 0) return message == null || messageOk
+        if (code == 0) return message.isNullOrBlank() || messageOk
         return codeOk && messageOk
     }
 }
@@ -89,5 +90,7 @@ data class RemoteMediaItemDto(
 
 @Serializable
 data class RemoteMediaMetadataDto(
-    val creationTime: String? = null
+    val creationTime: String? = null,
+    val width: JsonPrimitive? = null,
+    val height: JsonPrimitive? = null
 )

@@ -783,4 +783,151 @@ class GoogleAuthManagerTest {
 
         manager.dispose()
     }
+
+    @Test
+    fun legacyInvalidatedSessionWithoutSubTriggersAccountSwitchAndUnverifiedEmailDoesNotMatch() = runTest {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val serviceConfig = AuthorizationServiceConfiguration(
+            Uri.parse("$baseUrl/auth"),
+            Uri.parse("$baseUrl/token")
+        )
+        val authReq = AuthorizationRequest.Builder(
+            serviceConfig,
+            "123-abc.apps.googleusercontent.com",
+            ResponseTypeValues.CODE,
+            Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect")
+        ).build()
+        val authResp = AuthorizationResponse.Builder(authReq).setAuthorizationCode("code-legacy").build()
+
+        // Legacy store had email saved (no accountSub), and AuthState was cleared (invalidated session)
+        val store = InMemoryAuthStore().apply {
+            saveUserEmail("legacy@example.com")
+        }
+        val futureExp = (System.currentTimeMillis() / 1000L) + 3600L
+        val header = android.util.Base64.encodeToString(
+            """{"alg":"RS256","typ":"JWT"}""".toByteArray(),
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+        )
+        // Same email as legacy, but email_verified=false -> must still treat as account switch!
+        val unverifiedPayload = android.util.Base64.encodeToString(
+            """{"iss":"https://accounts.google.com","aud":"123-abc.apps.googleusercontent.com","exp":$futureExp,"sub":"sub-new-user","email":"legacy@example.com","email_verified":false,"nonce":"${authReq.nonce}"}""".toByteArray(),
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+        )
+        val unverifiedIdToken = "$header.$unverifiedPayload.sig"
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "application/json")
+                .setBody(
+                    """{"access_token":"new-at","refresh_token":"new-rt","token_type":"Bearer","expires_in":3600,"id_token":"$unverifiedIdToken"}"""
+                )
+        )
+
+        var wipeTriggered = false
+        val manager = GoogleAuthManager(
+            context = context,
+            authStore = store,
+            httpClient = OkHttpClient(),
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+        val result = manager.handleAuthResponse(
+            intent = authResp.toIntent(),
+            onBeforePublishAccountSwitch = {
+                wipeTriggered = true
+                true
+            }
+        )
+        assertTrue(result.isSuccess)
+        assertTrue("Legacy invalidated session with unverified email must trigger account switch", result.getOrThrow().accountChanged)
+        assertTrue(wipeTriggered)
+        manager.dispose()
+    }
+
+    @Test
+    fun signOutDuringTokenExchangeAbortsLoginCommitAndLeavesSignedOut() = runTest {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val serviceConfig = AuthorizationServiceConfiguration(
+            Uri.parse("$baseUrl/auth"),
+            Uri.parse("$baseUrl/token")
+        )
+        val authReq = AuthorizationRequest.Builder(
+            serviceConfig,
+            "123-abc.apps.googleusercontent.com",
+            ResponseTypeValues.CODE,
+            Uri.parse("com.googleusercontent.apps.123-abc:/oauth2redirect")
+        ).build()
+        val authResp = AuthorizationResponse.Builder(authReq).setAuthorizationCode("code-race").build()
+        val idToken = buildTestIdToken(
+            sub = "sub-race",
+            email = "race@example.com",
+            aud = "123-abc.apps.googleusercontent.com",
+            nonce = authReq.nonce
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "application/json")
+                .setBody(
+                    """{"access_token":"race-at","refresh_token":"race-rt","token_type":"Bearer","expires_in":3600,"id_token":"$idToken"}"""
+                )
+        )
+        server.enqueue(MockResponse().setResponseCode(200))
+
+        val store = InMemoryAuthStore()
+        lateinit var manager: GoogleAuthManager
+        val interceptingClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val resp = chain.proceed(chain.request())
+                if (chain.request().url.encodedPath.endsWith("/token")) {
+                    // Simulate concurrent sign-out while token exchange HTTP call is in flight
+                    kotlinx.coroutines.runBlocking {
+                        manager.clearLocalAuthForSignOut()
+                    }
+                }
+                resp
+            }
+            .build()
+        manager = GoogleAuthManager(
+            context = context,
+            authStore = store,
+            httpClient = interceptingClient,
+            revokeEndpoint = "$baseUrl/revoke",
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+
+        val result = manager.handleAuthResponse(authResp.toIntent())
+        assertTrue(result.isFailure)
+        assertFalse(manager.isSignedIn())
+        assertNull(store.loadAccountSub())
+        manager.dispose()
+    }
+
+    @Test
+    fun validateAndExtractIdTokenClaimsRejectsMismatchedAzpOnSingleAud() {
+        val manager = GoogleAuthManager(
+            context = context,
+            authStore = InMemoryAuthStore(),
+            httpClient = OkHttpClient(),
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+        val clientId = "123-abc.apps.googleusercontent.com"
+        val futureExp = (System.currentTimeMillis() / 1000L) + 3600L
+        val header = android.util.Base64.encodeToString(
+            """{"alg":"RS256","typ":"JWT"}""".toByteArray(),
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+        )
+        val payload = android.util.Base64.encodeToString(
+            """{"iss":"https://accounts.google.com","aud":"$clientId","azp":"other-client.apps.googleusercontent.com","exp":$futureExp,"sub":"sub-1","email":"a@b.com"}""".toByteArray(),
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+        )
+        var threw = false
+        try {
+            manager.validateAndExtractIdTokenClaims("$header.$payload.sig", clientId, null)
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue("Expected mismatched azp on single-string aud to be rejected", threw)
+        manager.dispose()
+    }
 }

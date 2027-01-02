@@ -1,5 +1,6 @@
 package com.m3n54.photosync.data.local
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -132,6 +133,7 @@ class SyncPreferencesStore internal constructor(context: Context) {
         @Volatile
         private var INSTANCE: SyncPreferencesStore? = null
 
+        @SuppressLint("StaticFieldLeak")
         @Volatile
         private var INSTANCE_APP: Context? = null
 

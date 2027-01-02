@@ -24,11 +24,11 @@ class MediaCacheRepository(
     private var inFlightRefresh: CompletableDeferred<List<LocalMediaItem>>? = null
     private var pendingForcedRefresh: CompletableDeferred<List<LocalMediaItem>>? = null
 
-    fun clearIfUnused() {
+    fun clearIfUnused(forceClear: Boolean = false) {
         synchronized(lock) {
             if (inFlightRefresh == null &&
                 pendingForcedRefresh == null &&
-                _mediaFlow.subscriptionCount.value == 0
+                (forceClear || _mediaFlow.subscriptionCount.value == 0)
             ) {
                 _mediaFlow.value = emptyList()
                 hasLoadedOnce = false

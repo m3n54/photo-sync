@@ -214,7 +214,7 @@ fun Modifier.galleryPinchToResizeGrid(
                 }
             } while (event.changes.any { it.pressed })
 
-            if (isPinching || hadPinch) {
+            if (isPinching) {
                 latestOnPreviewScaleChanged(1f)
             }
         }

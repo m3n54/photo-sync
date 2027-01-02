@@ -17,6 +17,7 @@ import com.m3n54.photosync.domain.UploadResult
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -38,7 +39,8 @@ class PhotosApiClient(
     private val contentResolver: ContentResolver,
     private val baseUrl: String = "https://photoslibrary.googleapis.com",
     private val chunkSizeBytes: Long = DEFAULT_CHUNK_SIZE_BYTES,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val chunkRetryBaseDelayMs: Long = DEFAULT_CHUNK_RETRY_DELAY_MS
 ) : PhotosRemoteGateway {
 
     private val apiHttpClient: OkHttpClient = httpClient.newBuilder()
@@ -63,6 +65,7 @@ class PhotosApiClient(
         val safeMime = sanitizeMimeType(mimeType)
         val safeHeaderName = sanitizeAsciiHeaderValue(fileName)
         val uploadContext = currentCoroutineContext()
+        val ioBuffer = ByteArray(ContentHasher.BUFFER_SIZE)
 
         val session = startUploadSession(
             accessToken = accessToken,
@@ -86,9 +89,12 @@ class PhotosApiClient(
             val finalSha = if (streamingDigest != null && hashedBytes == actualSize) {
                 streamingDigest!!.digest().toHexString()
             } else {
-                ContentHasher.sha256(contentResolver, contentUri) {
-                    uploadContext.ensureActive()
-                }
+                ContentHasher.sha256(
+                    contentResolver = contentResolver,
+                    uri = contentUri,
+                    onChunkRead = { uploadContext.ensureActive() },
+                    buffer = ioBuffer
+                )
             }
             return UploadResult(uploadToken = token, contentSha256 = finalSha)
         }
@@ -117,7 +123,8 @@ class PhotosApiClient(
                         hashedBytes += len
                     }
                 },
-                onProgress = { chunkWritten -> onProgress(offset + chunkWritten, actualSize) }
+                onProgress = { chunkWritten -> onProgress(offset + chunkWritten, actualSize) },
+                reusableBuffer = ioBuffer
             )
             val uploadRequest = Request.Builder()
                 .url(session.uploadUrl)
@@ -180,7 +187,8 @@ class PhotosApiClient(
                 if (ex !is TransientApiException && ex !is IOException) throw ex
                 attemptsOnSession++
                 if (attemptsOnSession >= MAX_SESSION_QUERY_RETRIES) throw ex
-                when (val queried = queryUploadStatus(accessToken, session.uploadUrl, actualSize)) {
+                backoffChunkRetry(attemptsOnSession, (ex as? RetryAfterTransientException)?.retryAfterMs)
+                when (val queried = queryUploadStatusWithRetry(accessToken, session.uploadUrl, actualSize)) {
                     is QueryStatusResult.Finalized -> {
                         if (!isFinal) {
                             throw UploadSessionExpiredException(
@@ -211,7 +219,7 @@ class PhotosApiClient(
                     attemptsOnSession = 0
                     val nextOffset = when {
                         outcome.receivedBytes != null -> outcome.receivedBytes.coerceIn(0L, actualSize)
-                        else -> when (val queried = queryUploadStatus(accessToken, session.uploadUrl, actualSize)) {
+                        else -> when (val queried = queryUploadStatusWithRetry(accessToken, session.uploadUrl, actualSize)) {
                             is QueryStatusResult.Finalized -> {
                                 if (!isFinal) {
                                     throw UploadSessionExpiredException(
@@ -229,8 +237,9 @@ class PhotosApiClient(
                         if (incompleteAttempts >= MAX_SESSION_QUERY_RETRIES) {
                             throw TransientApiException(503, "Upload belum selesai setelah $incompleteAttempts respons 308")
                         }
+                        backoffChunkRetry(incompleteAttempts, null)
                         if (nextOffset >= actualSize) {
-                            when (val queried = queryUploadStatus(accessToken, session.uploadUrl, actualSize)) {
+                            when (val queried = queryUploadStatusWithRetry(accessToken, session.uploadUrl, actualSize)) {
                                 is QueryStatusResult.Finalized -> {
                                     return@withContext finalizeUploadResult(queried.token)
                                 }
@@ -255,9 +264,48 @@ class PhotosApiClient(
         throw IllegalStateException("Upload selesai tanpa menerima uploadToken")
     }
 
+    private suspend fun backoffChunkRetry(attempt: Int, retryAfterMs: Long?) {
+        val computed = if (retryAfterMs != null && retryAfterMs > 0L) {
+            retryAfterMs.coerceAtMost(MAX_CHUNK_RETRY_DELAY_MS)
+        } else {
+            val exp = chunkRetryBaseDelayMs * (1L shl (attempt - 1).coerceIn(0, 4))
+            exp.coerceAtMost(MAX_CHUNK_RETRY_DELAY_MS)
+        }
+        if (computed > 0L) {
+            delay(computed)
+        }
+    }
+
+    private suspend fun queryUploadStatusWithRetry(
+        accessToken: String,
+        uploadUrl: String,
+        totalSize: Long
+    ): QueryStatusResult {
+        var attempt = 0
+        while (true) {
+            try {
+                return queryUploadStatus(accessToken, uploadUrl, totalSize)
+            } catch (ex: UploadSessionExpiredException) {
+                throw ex
+            } catch (ex: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (ex !is TransientApiException && ex !is IOException) throw ex
+                attempt++
+                if (attempt >= MAX_SESSION_QUERY_RETRIES) throw ex
+                backoffChunkRetry(attempt, (ex as? RetryAfterTransientException)?.retryAfterMs)
+            }
+        }
+    }
+
     private class UploadSessionExpiredException(
         statusCode: Int,
         message: String
+    ) : TransientApiException(statusCode, message)
+
+    private class RetryAfterTransientException(
+        statusCode: Int,
+        message: String,
+        val retryAfterMs: Long?
     ) : TransientApiException(statusCode, message)
 
     private sealed interface ChunkResponse {
@@ -324,7 +372,7 @@ class PhotosApiClient(
             when (status) {
                 "final" -> {
                     val token = resp.body?.string()?.trim()?.takeIf { it.isNotBlank() }
-                        ?: throw TransientApiException(503, "Upload session finalized without token")
+                        ?: throw UploadSessionExpiredException(503, "Upload session finalized without token")
                     QueryStatusResult.Finalized(token)
                 }
                 "cancelled" -> {
@@ -367,10 +415,22 @@ class PhotosApiClient(
         all
     }
 
-    override suspend fun listAppMediaItems(accessToken: String): List<RemoteMediaInfo> = withContext(ioDispatcher) {
-        val all = mutableListOf<RemoteMediaInfo>()
+    override suspend fun listAppMediaItems(accessToken: String): List<RemoteMediaInfo> {
+        val all = ArrayList<RemoteMediaInfo>()
+        listAppMediaItemsPaged(accessToken) { page ->
+            all.addAll(page)
+        }
+        return all
+    }
+
+    override suspend fun listAppMediaItemsPaged(
+        accessToken: String,
+        onPage: suspend (List<RemoteMediaInfo>) -> Unit
+    ): Int = withContext(ioDispatcher) {
+        var totalObserved = 0
         var pageToken: String? = null
         val seenTokens = mutableSetOf<String>()
+        val mimePool = HashMap<String, String>()
         var pages = 0
 
         do {
@@ -391,23 +451,41 @@ class PhotosApiClient(
                 val raw = resp.body?.string().orEmpty()
                 json.decodeFromString<ListMediaItemsResponse>(raw)
             }
+            val pageItems = ArrayList<RemoteMediaInfo>(parsed.mediaItems.size)
             for (item in parsed.mediaItems) {
                 val id = item.id.trim().takeIf { it.isNotEmpty() } ?: continue
                 val name = item.filename?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-                val mime = item.mimeType?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val rawMime = item.mimeType?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val mime = mimePool.getOrPut(rawMime) { rawMime }
                 val created = parseCreationTimeMillis(item.mediaMetadata?.creationTime) ?: continue
-                all.add(RemoteMediaInfo(id = id, fileName = name, mimeType = mime, creationTimeMillis = created))
+                val width = item.mediaMetadata?.width?.content?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+                val height = item.mediaMetadata?.height?.content?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+                pageItems.add(
+                    RemoteMediaInfo(
+                        id = id,
+                        fileName = name,
+                        mimeType = mime,
+                        creationTimeMillis = created,
+                        width = width,
+                        height = height
+                    )
+                )
+            }
+            if (pageItems.isNotEmpty()) {
+                totalObserved += pageItems.size
+                onPage(pageItems)
             }
             pageToken = parsed.nextPageToken
             pages++
         } while (!pageToken.isNullOrBlank() && pages < MAX_MEDIA_PAGES)
 
-        all
+        totalObserved
     }
 
     private fun parseCreationTimeMillis(raw: String?): Long? {
         val value = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        return runCatching { java.time.Instant.parse(value).toEpochMilli() }.getOrNull()
+        return runCatching { java.time.OffsetDateTime.parse(value).toInstant().toEpochMilli() }
+            .getOrElse { runCatching { java.time.Instant.parse(value).toEpochMilli() }.getOrNull() }
     }
 
     override suspend fun createAlbum(accessToken: String, title: String): RemoteAlbumInfo = withContext(ioDispatcher) {
@@ -465,7 +543,7 @@ class PhotosApiClient(
         val afdSize = runCatching {
             contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
         }.getOrNull()
-        return if (afdSize != null && afdSize > 0L) afdSize else fallbackSize
+        return if (afdSize != null && afdSize >= 0L) afdSize else fallbackSize
     }
 
     private fun validateUploadUrl(rawUrl: String): String {
@@ -502,6 +580,14 @@ class PhotosApiClient(
         return multiple * granularity
     }
 
+    private fun parseRetryAfterMillis(resp: Response): Long? {
+        val raw = resp.header("Retry-After")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        raw.toLongOrNull()?.let { seconds ->
+            return if (seconds > 0L) seconds * 1_000L else null
+        }
+        return null
+    }
+
     private fun ensureSuccess(resp: Response, operation: String) {
         if (resp.isSuccessful) return
         val code = resp.code
@@ -513,6 +599,10 @@ class PhotosApiClient(
         }.getOrDefault("")
         if (code == 401) throw AuthExpiredException("$operation: HTTP 401 Unauthorized")
         if (code == 408 || code == 429 || code in 500..599) {
+            val retryAfterMs = if (code == 429 || code == 503) parseRetryAfterMillis(resp) else null
+            if (retryAfterMs != null) {
+                throw RetryAfterTransientException(code, "$operation: HTTP $code $errBody", retryAfterMs)
+            }
             throw TransientApiException(code, "$operation: HTTP $code $errBody")
         }
         throw HttpApiException(code, "$operation gagal (HTTP $code): $errBody")
@@ -520,6 +610,8 @@ class PhotosApiClient(
 
     private companion object {
         const val DEFAULT_CHUNK_SIZE_BYTES = 8L * 1024L * 1024L
+        const val DEFAULT_CHUNK_RETRY_DELAY_MS = 500L
+        const val MAX_CHUNK_RETRY_DELAY_MS = 15_000L
         const val MAX_SESSION_QUERY_RETRIES = 3
         const val MAX_ALBUM_PAGES = 100
         const val MAX_MEDIA_PAGES = 2_000

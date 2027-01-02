@@ -17,7 +17,8 @@ class ContentUriRequestBody(
     private val length: Long,
     private val isCancelled: () -> Boolean = { false },
     private val onBytesWritten: (ByteArray, Int, Int) -> Unit = { _, _, _ -> },
-    private val onProgress: (chunkBytesWritten: Long) -> Unit = {}
+    private val onProgress: (chunkBytesWritten: Long) -> Unit = {},
+    private val reusableBuffer: ByteArray? = null
 ) : RequestBody() {
 
     override fun contentType(): MediaType? = mimeType.toMediaTypeOrNull()
@@ -30,7 +31,7 @@ class ContentUriRequestBody(
         val stream = contentResolver.openInputStream(uri)
             ?: throw IOException("Tidak dapat membuka stream file: $uri")
         stream.use { input ->
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            val buffer = reusableBuffer ?: ByteArray(DEFAULT_BUFFER_SIZE)
             if (offset > 0L) {
                 val positionedViaChannel = (input as? FileInputStream)?.let { fis ->
                     runCatching {

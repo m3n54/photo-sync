@@ -1,5 +1,6 @@
 package com.m3n54.photosync.data.local
 
+import android.annotation.SuppressLint
 import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
@@ -14,7 +15,8 @@ class SyncConverters {
     fun fromStatus(status: SyncStatus): String = status.name
 
     @TypeConverter
-    fun toStatus(value: String): SyncStatus = SyncStatus.valueOf(value)
+    fun toStatus(value: String): SyncStatus =
+        SyncStatus.entries.firstOrNull { it.name == value } ?: SyncStatus.PENDING
 }
 
 @Database(
@@ -39,6 +41,7 @@ abstract class SyncDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: SyncDatabase? = null
 
+        @SuppressLint("StaticFieldLeak")
         @Volatile
         private var INSTANCE_APP: Context? = null
 

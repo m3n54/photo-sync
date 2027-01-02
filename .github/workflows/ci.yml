@@ -9,9 +9,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -28,5 +33,5 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
 
-      - name: Run unit tests, debug lint, and R8 release verification
-        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease -PallowUnsignedRelease=true --no-daemon
+      - name: Run unit tests, debug/release lint, and R8 release verification
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:assembleRelease -PallowUnsignedRelease=true --no-daemon

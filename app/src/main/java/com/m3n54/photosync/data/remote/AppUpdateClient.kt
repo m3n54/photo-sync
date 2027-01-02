@@ -299,7 +299,10 @@ class AppUpdateClient(
             throw UpdateException("Ukuran APK tidak valid atau melebihi batas aman (200 MB)")
         }
 
-        val expectedSha256 = fetchExpectedSha256(info.sha256DownloadUrl)
+        val expectedSha256 = fetchExpectedSha256(
+            sha256Url = info.sha256DownloadUrl,
+            expectedFileName = info.apkName
+        )
 
         val parentDir = destinationFile.parentFile
             ?: throw UpdateException("Direktori cache update tidak valid")
@@ -410,7 +413,10 @@ class AppUpdateClient(
         }
     }
 
-    private suspend fun fetchExpectedSha256(sha256Url: String): String {
+    private suspend fun fetchExpectedSha256(
+        sha256Url: String,
+        expectedFileName: String? = null
+    ): String {
         val request = buildGitHubRequest(sha256Url, acceptJson = false)
         return executeWithValidatedRedirects(
             client = checkClient,
@@ -423,7 +429,7 @@ class AppUpdateClient(
             }
             ensureSuccessOrRateLimit(response, "Gagal mengunduh checksum SHA-256")
             val body = readBoundedBody(response, MAX_SHA256_BYTES)
-            parseSha256Digest(body)
+            parseSha256Digest(body, expectedFileName = expectedFileName)
                 ?: throw UpdateException("Format checksum SHA-256 tidak valid")
         }
     }
@@ -537,13 +543,29 @@ class AppUpdateClient(
         private const val MAX_REDIRECT_HOPS = 5
         private const val DOWNLOAD_BUFFER_BYTES = 32 * 1024
         private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
-        private val SHA256_LINE_REGEX = Regex("""^\s*([0-9a-fA-F]{64})(?:\s+\*?.+)?\s*$""")
+        private val SHA256_LINE_REGEX = Regex("""^\s*([0-9a-fA-F]{64})(?:\s+\*?(.+?))?\s*$""")
 
         private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
 
-        fun parseSha256Digest(raw: String): String? {
-            val firstLine = raw.lineSequence().firstOrNull { it.isNotBlank() } ?: return null
-            val match = SHA256_LINE_REGEX.matchEntire(firstLine) ?: return null
+        fun parseSha256Digest(raw: String, expectedFileName: String? = null): String? {
+            val nonBlankLines = raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+            if (nonBlankLines.isEmpty()) return null
+            if (!expectedFileName.isNullOrBlank()) {
+                val matchedLine = nonBlankLines.firstOrNull { line ->
+                    val m = SHA256_LINE_REGEX.matchEntire(line) ?: return@firstOrNull false
+                    val namePart = m.groupValues[2].trim().substringAfterLast('/')
+                    namePart.equals(expectedFileName, ignoreCase = false)
+                }
+                if (matchedLine != null) {
+                    val m = SHA256_LINE_REGEX.matchEntire(matchedLine) ?: return null
+                    return m.groupValues[1].lowercase(Locale.ROOT)
+                }
+            }
+            val match = SHA256_LINE_REGEX.matchEntire(nonBlankLines.first()) ?: return null
+            val listedName = match.groupValues[2].trim().substringAfterLast('/')
+            if (!expectedFileName.isNullOrBlank() && listedName.isNotEmpty() && listedName != expectedFileName) {
+                return null
+            }
             return match.groupValues[1].lowercase(Locale.ROOT)
         }
 

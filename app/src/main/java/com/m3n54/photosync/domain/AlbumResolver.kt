@@ -21,7 +21,7 @@ class AlbumResolver(
         if (!fetchedRemoteList) {
             val remoteAlbums = apiClient.listAppAlbums(accessToken)
             for (album in remoteAlbums) {
-                val title = album.title?.takeIf { it.isNotBlank() } ?: continue
+                val title = BackupAlbumTarget.sanitizeAlbumTitle(album.title) ?: continue
                 remoteTitleToIdCache.putIfAbsent(title, album.id)
             }
             fetchedRemoteList = true

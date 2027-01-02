@@ -18,7 +18,9 @@ data class RemoteMediaInfo(
     val id: String,
     val fileName: String,
     val mimeType: String,
-    val creationTimeMillis: Long
+    val creationTimeMillis: Long,
+    val width: Int? = null,
+    val height: Int? = null
 )
 
 data class BatchUploadItem(
@@ -53,6 +55,21 @@ interface PhotosRemoteGateway {
      */
     suspend fun listAppMediaItems(accessToken: String): List<RemoteMediaInfo> =
         throw UnsupportedOperationException("listAppMediaItems tidak didukung oleh gateway ini")
+
+    /**
+     * Streams app-created media items page by page to bound heap usage on large libraries.
+     * Returns the total number of remote items observed across all pages.
+     */
+    suspend fun listAppMediaItemsPaged(
+        accessToken: String,
+        onPage: suspend (List<RemoteMediaInfo>) -> Unit
+    ): Int {
+        val all = listAppMediaItems(accessToken)
+        if (all.isNotEmpty()) {
+            onPage(all)
+        }
+        return all.size
+    }
 
     suspend fun batchCreateMediaItems(
         accessToken: String,

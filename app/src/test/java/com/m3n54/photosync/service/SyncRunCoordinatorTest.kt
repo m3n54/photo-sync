@@ -45,6 +45,7 @@ class SyncRunCoordinatorTest {
         override suspend fun getGalleryRecords(): List<GallerySyncRecord> = emptyList()
         override suspend fun getByStatus(status: SyncStatus): List<SyncedItemEntity> = emptyList()
         override suspend fun getSyncedBucketFingerprints(): List<SyncedBucketFingerprint> = emptyList()
+        override suspend fun getClaimedRemoteMedia(): List<com.m3n54.photosync.data.local.ClaimedRemoteMedia> = emptyList()
         override suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity> = emptyList()
         override suspend fun upsert(item: SyncedItemEntity) = Unit
         override suspend fun upsertAll(items: List<SyncedItemEntity>) = Unit

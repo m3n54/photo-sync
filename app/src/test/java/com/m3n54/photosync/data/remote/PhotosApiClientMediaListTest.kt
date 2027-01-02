@@ -43,7 +43,7 @@ class PhotosApiClientMediaListTest {
         server.enqueue(
             MockResponse().setResponseCode(200).setBody(
                 """{"mediaItems":[
-                    {"id":"m1","filename":"IMG_1.jpg","mimeType":"image/jpeg","mediaMetadata":{"creationTime":"2026-12-01T03:04:05Z"}},
+                    {"id":"m1","filename":"IMG_1.jpg","mimeType":"image/jpeg","mediaMetadata":{"creationTime":"2026-12-01T03:04:05Z","width":"4032","height":"3024"}},
                     {"id":"","filename":"no_id.jpg","mimeType":"image/jpeg","mediaMetadata":{"creationTime":"2026-12-01T03:04:05Z"}},
                     {"id":"m3","filename":"no_time.jpg","mimeType":"image/jpeg"}
                 ],"nextPageToken":"tok 2"}"""
@@ -52,7 +52,7 @@ class PhotosApiClientMediaListTest {
         server.enqueue(
             MockResponse().setResponseCode(200).setBody(
                 """{"mediaItems":[
-                    {"id":"m2","filename":"VID_2.mp4","mimeType":"video/mp4","mediaMetadata":{"creationTime":"2026-12-02T00:00:00.500Z"}}
+                    {"id":"m2","filename":"VID_2.mp4","mimeType":"video/mp4","mediaMetadata":{"creationTime":"2026-12-02T00:00:00.500Z","width":1920,"height":1080}}
                 ]}"""
             )
         )
@@ -61,8 +61,12 @@ class PhotosApiClientMediaListTest {
 
         assertEquals(listOf("m1", "m2"), items.map { it.id })
         assertEquals(java.time.Instant.parse("2026-12-01T03:04:05Z").toEpochMilli(), items[0].creationTimeMillis)
+        assertEquals(4032, items[0].width)
+        assertEquals(3024, items[0].height)
         assertEquals(java.time.Instant.parse("2026-12-02T00:00:00.500Z").toEpochMilli(), items[1].creationTimeMillis)
         assertEquals("video/mp4", items[1].mimeType)
+        assertEquals(1920, items[1].width)
+        assertEquals(1080, items[1].height)
 
         val first = server.takeRequest()
         assertTrue(first.path.orEmpty().startsWith("/v1/mediaItems?pageSize=100"))
@@ -80,5 +84,38 @@ class PhotosApiClientMediaListTest {
         } catch (_: AuthExpiredException) {
             // expected
         }
+    }
+
+    @Test
+    fun streamsPagesAndParsesNumericRfc3339TimezoneOffsets() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"mediaItems":[
+                    {"id":"m-offset","filename":"IMG_TZ.jpg","mimeType":"image/jpeg","mediaMetadata":{"creationTime":"2026-12-01T10:04:05+07:00","width":"4000","height":"3000"}}
+                ],"nextPageToken":"page-2"}"""
+            )
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"mediaItems":[
+                    {"id":"m-utc","filename":"IMG_UTC.jpg","mimeType":"image/jpeg","mediaMetadata":{"creationTime":"2026-12-01T03:04:05Z","width":"4000","height":"3000"}}
+                ]}"""
+            )
+        )
+
+        val seenPages = mutableListOf<List<String>>()
+        val collected = mutableListOf<com.m3n54.photosync.domain.RemoteMediaInfo>()
+        val total = client.listAppMediaItemsPaged("access-tok") { page ->
+            seenPages.add(page.map { it.id })
+            collected.addAll(page)
+        }
+
+        assertEquals(2, total)
+        assertEquals(listOf(listOf("m-offset"), listOf("m-utc")), seenPages)
+        assertEquals(
+            java.time.Instant.parse("2026-12-01T03:04:05Z").toEpochMilli(),
+            collected[0].creationTimeMillis
+        )
+        assertEquals(collected[0].creationTimeMillis, collected[1].creationTimeMillis)
     }
 }

@@ -34,6 +34,7 @@
     <string name="sync_auth_expired_banner">Sesi Google kedaluwarsa. Login ulang di Pengaturan.</string>
     <string name="sync_summary_done">Backup selesai: %1$d berhasil, %2$d gagal</string>
     <string name="sync_summary_stopped">Backup dihentikan: %1$d berhasil, %2$d gagal</string>
+    <string name="sync_start_failed">Gagal memulai layanan backup. Coba lagi saat aplikasi terbuka.</string>
 
     <string name="backup_target_dialog_title">Pilih Tujuan Backup</string>
     <string name="backup_target_item_count">%1$d item akan di-backup ke Google Photos.</string>
@@ -95,13 +96,14 @@
     <string name="settings_status_auth_failed_fallback">Otentikasi gagal</string>
     <string name="settings_status_signed_out">Akun terputus dan riwayat sync lokal dibersihkan.</string>
     <string name="settings_recover_title">Pulihkan Status Backup</string>
-    <string name="settings_recover_subtitle">Cocokkan foto di HP dengan foto yang pernah di-backup lewat aplikasi ini ke Google Photos (berdasarkan nama file, tipe, dan waktu). Yang cocok ditandai Tersimpan dan tidak diunggah ulang. Foto hasil pemulihan tidak masuk Free Up Space demi keamanan.</string>
+    <string name="settings_recover_subtitle">Cocokkan foto di HP dengan foto yang pernah di-backup lewat aplikasi ini ke Google Photos (nama file, tipe, waktu, dan resolusi). Foto yang cocok dan terverifikasi otomatis ditandai Tersimpan dan langsung siap untuk Free Up Space.</string>
     <string name="settings_recover_button">Pulihkan dari Google Photos</string>
     <string name="settings_recover_running">Memeriksa Google Photos…</string>
-    <string name="settings_status_recover_done">Pemulihan selesai: %1$d foto/video di HP ditandai Tersimpan (dari %2$d item di Google Photos).</string>
+    <string name="settings_status_recover_done">Pemulihan selesai: %1$d foto/video diperbarui (%2$d siap Free Up Space, dari %3$d item di Google Photos).</string>
     <string name="settings_status_recover_busy">Tidak bisa memulihkan saat backup sedang berjalan.</string>
     <string name="settings_status_recover_auth">Sesi login kedaluwarsa. Login ulang lalu coba lagi.</string>
     <string name="settings_status_recover_failed">Pemulihan gagal: %1$s</string>
+    <string name="sync_recovering_history_banner">Memulihkan status backup &amp; daftar Free Up Space…</string>
     <string name="settings_status_autobackup_enabled">Auto-Backup terjadwal aktif.</string>
     <string name="settings_status_autobackup_disabled">Auto-Backup terjadwal dimatikan.</string>
     <string name="settings_status_autobackup_queued_wifi">Auto-backup diantrekan (menunggu Wi-Fi).</string>
@@ -157,4 +159,69 @@
     <string name="notif_auth_expired">Sesi login kedaluwarsa. Buka app untuk login ulang.</string>
     <string name="notif_finished">Selesai: %1$d berhasil, %2$d gagal</string>
     <string name="notif_stopped">Dihentikan: %1$d berhasil, %2$d gagal</string>
+
+    <string name="action_storage_manager">Kelola Ruang &amp; Statistik</string>
+    <string name="action_refresh">Segarkan</string>
+    <string name="storage_title">Kelola Ruang &amp; Backup</string>
+    <string name="storage_tab_overview">Ringkasan</string>
+    <string name="storage_tab_large">File Besar</string>
+    <string name="storage_tab_duplicates">Duplikat</string>
+    <string name="storage_tab_failed">Gagal</string>
+    <string name="storage_tab_failed_count">Gagal (%1$d)</string>
+
+    <string name="storage_overview_title">Ringkasan Media Lokal</string>
+    <string name="storage_overview_total">%1$d file • %2$s</string>
+    <string name="storage_overview_empty">Belum ada foto atau video yang terdeteksi di perangkat.</string>
+    <string name="storage_legend_free_up">Siap Free Up</string>
+    <string name="storage_legend_synced_unverified">Tersimpan (belum verifikasi)</string>
+    <string name="storage_legend_pending">Belum di-backup</string>
+    <string name="storage_legend_failed">Gagal backup</string>
+    <string name="storage_legend_stat">%1$d • %2$s</string>
+    <string name="storage_action_free_up_size">Free Up (%1$s)</string>
+    <string name="storage_action_backup_count">Backup (%1$d)</string>
+
+    <string name="storage_folders_title">Analisis per Folder</string>
+    <string name="storage_sort_total_size">Terbesar</string>
+    <string name="storage_sort_free_up">Bisa Free Up</string>
+    <string name="storage_sort_pending">Belum Backup</string>
+    <string name="storage_folder_summary">%1$d/%2$d tersimpan • %3$s</string>
+    <string name="storage_folder_free_up_hint">Siap Free Up: %1$d file (%2$s)</string>
+    <string name="storage_folder_failed_hint">%1$d item gagal backup</string>
+    <string name="storage_folder_open_gallery">Galeri</string>
+
+    <string name="storage_large_preset_mb">≥ %1$d MB</string>
+    <string name="storage_large_videos_only">Video saja</string>
+    <string name="storage_large_summary">%1$d file besar • Total %2$s</string>
+    <string name="storage_large_empty">Tidak ada file yang memenuhi filter ukuran ini.</string>
+    <string name="storage_item_subtitle">%1$s • %2$s</string>
+    <string name="storage_item_video_badge">Video</string>
+    <string name="storage_item_free_up_short">Free Up</string>
+    <string name="storage_item_backup_short">Backup</string>
+
+    <string name="storage_dup_title">Deteksi Duplikat Lokal (SHA-256)</string>
+    <string name="storage_dup_desc">Memindai file lokal berukuran identik dengan verifikasi hash SHA-256 eksak untuk menemukan salinan kembar tanpa menyentuh foto unik.</string>
+    <string name="storage_dup_candidates_hint">%1$d file memiliki ukuran sama dan siap diperiksa.</string>
+    <string name="storage_dup_no_candidates">Tidak ada file dengan ukuran identik — tidak ada duplikat lokal.</string>
+    <string name="storage_dup_scan_button">Pindai Duplikat</string>
+    <string name="storage_dup_rescan_button">Pindai Ulang</string>
+    <string name="storage_dup_cancel_button">Batalkan</string>
+    <string name="storage_dup_scanning">Memeriksa hash %1$d/%2$d kandidat…</string>
+    <string name="storage_dup_none_found">Selesai memindai %1$d kandidat: tidak ditemukan file duplikat identik.</string>
+    <string name="storage_dup_summary">%1$d grup duplikat • %2$d salinan berlebih (%3$s)</string>
+    <string name="storage_dup_unreadable_note">%1$d file tidak dapat dibaca saat pemindaian dan dilewati dengan aman.</string>
+    <string name="storage_dup_stale_hint">Ada media baru sejak pemindaian terakhir. Pindai ulang untuk hasil terbaru.</string>
+    <string name="storage_dup_action_free_up">Free Up Duplikat (%1$s)</string>
+    <string name="storage_dup_action_backup_one">Backup 1 Salinan/Grup (%1$d)</string>
+    <string name="storage_dup_group_header">%1$d salinan identik • %2$s/file (hemat %3$s)</string>
+    <string name="storage_dup_badge_primary">Utama (Disimpan)</string>
+    <string name="storage_dup_badge_redundant">Duplikat</string>
+    <string name="storage_dup_error">Pemindaian duplikat gagal: %1$s</string>
+    <string name="storage_dup_error_fallback">Kesalahan tidak diketahui</string>
+
+    <string name="storage_failed_empty_title">Tidak ada backup gagal</string>
+    <string name="storage_failed_empty_subtitle">Semua foto &amp; video yang telah diproses berjalan tanpa kendala.</string>
+    <string name="storage_failed_summary">%1$d file gagal backup (%2$s)</string>
+    <string name="storage_failed_retry_all">Coba Ulang Semua (%1$d)</string>
+    <string name="storage_failed_retry_one">Coba Ulang</string>
+    <string name="storage_failed_unknown_error">Gagal mengunggah. Periksa koneksi lalu coba ulang.</string>
 </resources>

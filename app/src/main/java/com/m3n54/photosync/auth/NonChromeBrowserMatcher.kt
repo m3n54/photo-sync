@@ -199,13 +199,5 @@ class NonChromeBrowserMatcher : BrowserMatcher {
 
         internal val UNPINNED_CURATED_BY_PACKAGE: Map<String, CuratedUnpinnedBrowserSpec> =
             UNPINNED_CURATED_SPECS.associateBy { it.packageName }
-
-        internal val PINNED_BROWSER_PRIORITY: List<String> =
-            PINNED_BROWSER_SPECS.map { it.packageName }
-
-        internal val VERIFIED_SIGNATURE_PINS: Map<String, Set<String>> =
-            PINNED_BROWSER_SPECS.associate { it.packageName to it.signaturePins }
-
-        internal val TRUSTED_PACKAGES: Set<String> = VERIFIED_SIGNATURE_PINS.keys
     }
 }

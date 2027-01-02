@@ -13,7 +13,9 @@ import com.m3n54.photosync.auth.EncryptedAuthStore
 import com.m3n54.photosync.auth.GoogleAuthManager
 import com.m3n54.photosync.data.local.SyncDatabase
 import com.m3n54.photosync.data.local.SyncPreferencesStore
+import com.m3n54.photosync.data.media.ContentHasher
 import com.m3n54.photosync.data.media.MediaCacheRepository
+import com.m3n54.photosync.data.media.MediaPermissionsHelper
 import com.m3n54.photosync.data.media.MediaStoreRepository
 import com.m3n54.photosync.data.remote.AppUpdateClient
 import com.m3n54.photosync.data.remote.PhotosApiClient
@@ -28,12 +30,21 @@ import com.m3n54.photosync.service.DefaultBackupServiceRunner
 import com.m3n54.photosync.service.SyncRunCoordinator
 import com.m3n54.photosync.ui.gallery.GalleryViewModel
 import com.m3n54.photosync.ui.settings.SettingsViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
 class AppContainer(context: Context) {
     private val appContext: Context = context.applicationContext
+    private val appRecoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -66,8 +77,31 @@ class AppContainer(context: Context) {
 
     fun currentSyncSettings() = prefsStore.currentSettings()
 
-    fun trimMediaCacheIfUnused() {
-        mediaCacheRepo.clearIfUnused()
+    fun trimMediaCacheIfUnused(forceClear: Boolean = false) {
+        mediaCacheRepo.clearIfUnused(forceClear = forceClear)
+    }
+
+    fun triggerPendingRecoveryAfterPermission() {
+        if (!backupHistoryRecovery.hasPendingRecoveryAfterPermission()) return
+        if (!MediaPermissionsHelper.hasMediaPermissions(appContext)) return
+        if (!authManager.authSession.value.isSignedIn) {
+            backupHistoryRecovery.clearPendingRecoveryAfterPermission()
+            return
+        }
+        appRecoveryScope.launch {
+            try {
+                if (!backupHistoryRecovery.hasPendingRecoveryAfterPermission()) return@launch
+                if (!authManager.authSession.value.isSignedIn) {
+                    backupHistoryRecovery.clearPendingRecoveryAfterPermission()
+                    return@launch
+                }
+                backupHistoryRecovery.recover()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Best-effort background recovery trigger
+            }
+        }
     }
 
     val accountDataCleaner: AccountDataCleaner by lazy {
@@ -102,14 +136,26 @@ class AppContainer(context: Context) {
     }
 
     private val backupHistoryRecovery: BackupHistoryRecovery by lazy {
+        val hashBuffer = ByteArray(ContentHasher.BUFFER_SIZE)
         BackupHistoryRecovery(
             tokenProvider = authManager,
             apiClient = apiClient,
-            loadLocalMedia = { mediaRepo.loadAllMedia() },
+            loadLocalMedia = { mediaCacheRepo.refresh(force = true) },
             syncItemDao = database.syncItemDao(),
-            progressBus = progressBus
+            progressBus = progressBus,
+            hashContent = { uri, onChunkRead ->
+                ContentHasher.sha256(appContext.contentResolver, uri, onChunkRead, hashBuffer)
+            },
+            hasMediaPermission = { MediaPermissionsHelper.hasMediaPermissions(appContext) },
+            onBeforeReadDb = { heldGen -> accountDataCleaner.awaitStartupClean(heldBusGeneration = heldGen) }
         )
     }
+
+    // Lazily subscribe to backupHistoryRecovery.isRecovering off the main thread so cold-start
+    // GalleryViewModel creation does not eagerly instantiate OkHttpClient on the main thread.
+    private val lazyRecoveryStateFlow = flow {
+        emitAll(backupHistoryRecovery.isRecovering)
+    }.flowOn(Dispatchers.IO)
 
     val viewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
@@ -124,6 +170,7 @@ class AppContainer(context: Context) {
                     contentResolver = appContext.contentResolver,
                     progressBus = progressBus,
                     isSignedInSource = authManager.authSession.map { it.isSignedIn },
+                    isRecoveringHistorySource = lazyRecoveryStateFlow,
                     folderAlbumDao = database.folderAlbumDao(),
                     fetchRemoteAppAlbums = {
                         authManager.withFreshAccessToken { token ->
@@ -132,11 +179,19 @@ class AppContainer(context: Context) {
                     },
                     onRefreshAuthSession = authManager::refreshSession,
                     onStartBackupAction = { ids, albumTarget ->
-                        BackupForegroundService.startBackup(appContext, ids, albumTarget)
+                        BackupForegroundService.startBackup(
+                            context = appContext,
+                            mediaIds = ids,
+                            albumTarget = albumTarget,
+                            requestedEpoch = authManager.currentEpoch()
+                        )
                     },
                     onStopBackupAction = { BackupForegroundService.stopActiveUserBackup(appContext) },
                     authEpochProvider = authManager::currentEpoch,
-                    onBeforeReadDb = accountDataCleaner::awaitStartupClean
+                    onBeforeReadDb = accountDataCleaner::awaitStartupClean,
+                    onGuardedDbWrite = { expectedEpoch, block ->
+                        accountDataCleaner.withDbWriteGuard(expectedEpoch, authManager::currentEpoch, block)
+                    }
                 ) as T
 
                 modelClass.isAssignableFrom(SettingsViewModel::class.java) -> SettingsViewModel(
@@ -149,10 +204,25 @@ class AppContainer(context: Context) {
                     accountDataCleaner = accountDataCleaner,
                     appUpdateClient = appUpdateClient,
                     historyRecovery = backupHistoryRecovery,
+                    recoveryScope = appRecoveryScope,
                     verifyDownloadedApk = { apkFile ->
                         ApkInstallerHelper.verifyDownloadedApk(appContext, apkFile)
                     }
                 ) as T
+
+                modelClass.isAssignableFrom(com.m3n54.photosync.ui.storage.StorageManagerViewModel::class.java) ->
+                    com.m3n54.photosync.ui.storage.StorageManagerViewModel(
+                        savedStateHandle = extras.createSavedStateHandle(),
+                        syncItemDao = database.syncItemDao(),
+                        mediaCacheRepo = mediaCacheRepo,
+                        contentResolver = appContext.contentResolver,
+                        authSessionChangeSource = authManager.authSession,
+                        authEpochProvider = authManager::currentEpoch,
+                        onBeforeReadDb = accountDataCleaner::awaitStartupClean,
+                        onGuardedDbWrite = { expectedEpoch, block ->
+                            accountDataCleaner.withDbWriteGuard(expectedEpoch, authManager::currentEpoch, block)
+                        }
+                    ) as T
 
                 else -> throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
             }
@@ -175,7 +245,9 @@ class AppContainer(context: Context) {
                     mediaCacheRepo = mediaCacheRepo,
                     syncRunCoordinator = syncRunCoordinator,
                     progressBus = progressBus,
-                    onBeforeReadDb = accountDataCleaner::awaitStartupClean
+                    onBeforeReadDbWithGeneration = { gen ->
+                        accountDataCleaner.awaitStartupClean(heldBusGeneration = gen)
+                    }
                 )
                 else -> null
             }

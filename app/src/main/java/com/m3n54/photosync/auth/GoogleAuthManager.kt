@@ -229,97 +229,132 @@ class GoogleAuthManager(
         return authIntent
     }
 
+    private val sessionTransitionMutex = Mutex()
+    private val signOutSeq = AtomicLong(0L)
+
     suspend fun handleAuthResponse(
         intent: Intent,
         onBeforePublishAccountSwitch: (suspend () -> Boolean)? = null
     ): Result<AuthHandleOutcome> {
+        val startSignOutSeq = signOutSeq.get()
         return try {
             val resp = AuthorizationResponse.fromIntent(intent)
             val ex = AuthorizationException.fromIntent(intent)
             if (ex != null) throw ex
             requireNotNull(resp) { "Authorization response kosong." }
+            val configuredClientId = resolveClientId()
+            if (OAuthClientIdValidator.isValid(configuredClientId)) {
+                require(resp.request.clientId == configuredClientId) {
+                    "Client ID respons otentikasi tidak cocok dengan konfigurasi aplikasi."
+                }
+            }
 
             val state = AuthState(resp, null)
             val tokenResponse = performTokenRequest(resp.createTokenExchangeRequest())
             state.update(tokenResponse, null)
+            val newTokenForRollback = tokenResponse.refreshToken ?: tokenResponse.accessToken
 
             val claims = validateAndExtractIdTokenClaims(
                 idToken = tokenResponse.idToken,
                 expectedClientId = resp.request.clientId,
                 expectedNonce = resp.request.nonce
             )
-            val previous = withContext(ioDispatcher) {
-                synchronized(stateLock) {
-                    val prev = loadOrCacheStateLocked()
-                    PreviousSessionSnapshot(
-                        sub = authStore.loadAccountSub(),
-                        email = authStore.loadUserEmail(),
-                        token = prev?.refreshToken ?: prev?.accessToken,
-                        authorized = prev?.isAuthorized == true
-                    )
-                }
-            }
-            val previousSub = previous.sub
-            val previousToken = previous.token
-            val hadPreviousSession = previous.authorized || previousSub != null
-            // Sessions saved before accountSub existed have no stored sub; fall back to a
-            // case-insensitive email match so re-login of the same account keeps local history.
-            val sameAccount = if (previousSub != null) {
-                previousSub == claims.sub
-            } else {
-                !previous.email.isNullOrBlank() &&
-                    !claims.email.isNullOrBlank() &&
-                    previous.email.equals(claims.email, ignoreCase = true)
-            }
-            val accountChanged = hadPreviousSession && !sameAccount
-            val newTokenForRollback = tokenResponse.refreshToken ?: tokenResponse.accessToken
 
-            withContext(NonCancellable + ioDispatcher) {
-                val needsWipe = synchronized(stateLock) {
-                    val pendingWipe = authStore.hasPendingAccountDbWipe()
-                    val shouldWipe = accountChanged || pendingWipe
-                    if (shouldWipe) {
-                        accountSwitchInProgress = true
-                        authEpoch.incrementAndGet()
-                        authStore.markPendingAccountDbWipe()
-                    }
-                    shouldWipe
+            sessionTransitionMutex.withLock {
+                if (signOutSeq.get() != startSignOutSeq) {
+                    revokeTokenBestEffort(newTokenForRollback)
+                    throw IllegalStateException("Login dibatalkan karena pengguna keluar dari akun.")
                 }
-                try {
-                    if (needsWipe) {
-                        val cleanedCleanly = try {
-                            onBeforePublishAccountSwitch?.invoke() ?: true
+
+                val previous = withContext(ioDispatcher) {
+                    synchronized(stateLock) {
+                        val prev = loadOrCacheStateLocked()
+                        PreviousSessionSnapshot(
+                            sub = authStore.loadAccountSub(),
+                            email = authStore.loadUserEmail(),
+                            token = prev?.refreshToken ?: prev?.accessToken,
+                            authorized = prev?.isAuthorized == true,
+                            hasStoredState = prev != null
+                        )
+                    }
+                }
+                val previousSub = previous.sub
+                val previousToken = previous.token
+                val hadPreviousSession = previous.authorized ||
+                    previousSub != null ||
+                    !previous.email.isNullOrBlank() ||
+                    previous.hasStoredState
+                // Sessions saved before accountSub existed have no stored sub; fall back to a
+                // case-insensitive verified email match so re-login of the same account keeps local history.
+                val sameAccount = if (previousSub != null) {
+                    previousSub == claims.sub
+                } else {
+                    claims.emailVerified &&
+                        !previous.email.isNullOrBlank() &&
+                        !claims.email.isNullOrBlank() &&
+                        previous.email.equals(claims.email, ignoreCase = true)
+                }
+                val accountChanged = hadPreviousSession && !sameAccount
+
+                withContext(NonCancellable + ioDispatcher) {
+                    val needsWipe = synchronized(stateLock) {
+                        if (signOutSeq.get() != startSignOutSeq) {
+                            throw IllegalStateException("Login dibatalkan karena pengguna keluar dari akun.")
+                        }
+                        val pendingWipe = authStore.hasPendingAccountDbWipe()
+                        val shouldWipe = accountChanged || pendingWipe
+                        if (shouldWipe) {
+                            accountSwitchInProgress = true
+                            authEpoch.incrementAndGet()
+                            authStore.markPendingAccountDbWipe()
+                        }
+                        shouldWipe
+                    }
+                    try {
+                        if (needsWipe) {
+                            val cleanedCleanly = try {
+                                onBeforePublishAccountSwitch?.invoke() ?: true
+                            } catch (err: Throwable) {
+                                revokeTokenBestEffort(newTokenForRollback)
+                                throw err
+                            }
+                            if (!cleanedCleanly) {
+                                revokeTokenBestEffort(newTokenForRollback)
+                                throw IllegalStateException(
+                                    "Backup akun sebelumnya belum berhenti. Coba ganti akun lagi beberapa saat."
+                                )
+                            }
+                        }
+                        if (signOutSeq.get() != startSignOutSeq) {
+                            revokeTokenBestEffort(newTokenForRollback)
+                            throw IllegalStateException("Login dibatalkan karena pengguna keluar dari akun.")
+                        }
+                        try {
+                            synchronized(stateLock) {
+                                authStore.saveSession(state, claims.email, claims.sub)
+                                authEpoch.incrementAndGet()
+                                cachedState = state
+                                accountSwitchInProgress = false
+                            }
                         } catch (err: Throwable) {
                             revokeTokenBestEffort(newTokenForRollback)
                             throw err
                         }
-                        if (!cleanedCleanly) {
-                            revokeTokenBestEffort(newTokenForRollback)
-                            throw IllegalStateException(
-                                "Backup akun sebelumnya belum berhenti. Coba ganti akun lagi beberapa saat."
-                            )
+                    } finally {
+                        synchronized(stateLock) {
+                            accountSwitchInProgress = false
                         }
                     }
-                    synchronized(stateLock) {
-                        authEpoch.incrementAndGet()
-                        cachedState = state
-                        authStore.saveSession(state, claims.email, claims.sub)
-                        accountSwitchInProgress = false
-                    }
-                } finally {
-                    synchronized(stateLock) {
-                        accountSwitchInProgress = false
-                    }
+                    refreshSession()
                 }
-                refreshSession()
-            }
-            Result.success(
-                AuthHandleOutcome(
-                    email = claims.email,
-                    accountChanged = accountChanged,
-                    previousTokenToRevoke = if (accountChanged) previousToken else null
+                Result.success(
+                    AuthHandleOutcome(
+                        email = claims.email,
+                        accountChanged = accountChanged,
+                        previousTokenToRevoke = if (accountChanged) previousToken else null
+                    )
                 )
-            )
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -346,35 +381,49 @@ class GoogleAuthManager(
 
     private suspend fun obtainAccessToken(forceRefresh: Boolean): String = tokenMutex.withLock {
         val startEpoch = authEpoch.get()
-        val (needsRefresh, existingToken, beforeAccessToken, beforeExpiry, refreshRequest) = synchronized(stateLock) {
-            if (accountSwitchInProgress) {
-                throw AuthExpiredException("Sedang mengganti akun, silakan tunggu sebentar.")
-            }
-            val state = loadOrCacheStateLocked()
-                ?: throw AuthExpiredException("Belum login ke akun Google pribadi.")
-            val snapshot = AuthState.jsonDeserialize(state.jsonSerializeString())
-            if (forceRefresh) {
-                snapshot.needsTokenRefresh = true
-            }
-            val needs = snapshot.needsTokenRefresh || snapshot.accessToken.isNullOrBlank()
-            val req = if (needs) {
-                try {
-                    snapshot.createTokenRefreshRequest()
-                } catch (_: Exception) {
-                    throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang di Pengaturan.")
+        val snapshotInfo = withContext(ioDispatcher) {
+            synchronized(stateLock) {
+                if (accountSwitchInProgress) {
+                    throw AuthExpiredException("Sedang mengganti akun, silakan tunggu sebentar.")
                 }
-            } else {
-                null
+                val state = loadOrCacheStateLocked()
+                    ?: throw AuthExpiredException("Belum login ke akun Google pribadi.")
+                val currentToken = state.accessToken
+                // Fast path: avoid JSON serialize/deserialize cloning when the cached access token is still valid.
+                if (!forceRefresh && !state.needsTokenRefresh && !currentToken.isNullOrBlank()) {
+                    return@synchronized TokenRefreshSnapshot(
+                        needsRefresh = false,
+                        existingToken = currentToken,
+                        beforeAccessToken = currentToken,
+                        beforeExpiry = state.accessTokenExpirationTime,
+                        refreshRequest = null
+                    )
+                }
+                val snapshot = AuthState.jsonDeserialize(state.jsonSerializeString())
+                if (forceRefresh) {
+                    snapshot.needsTokenRefresh = true
+                }
+                val needs = snapshot.needsTokenRefresh || snapshot.accessToken.isNullOrBlank()
+                val req = if (needs) {
+                    try {
+                        snapshot.createTokenRefreshRequest()
+                    } catch (_: Exception) {
+                        throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang di Pengaturan.")
+                    }
+                } else {
+                    null
+                }
+                TokenRefreshSnapshot(
+                    needsRefresh = needs,
+                    existingToken = snapshot.accessToken,
+                    beforeAccessToken = snapshot.accessToken,
+                    beforeExpiry = snapshot.accessTokenExpirationTime,
+                    refreshRequest = req
+                )
             }
-            TokenRefreshSnapshot(
-                needsRefresh = needs,
-                existingToken = snapshot.accessToken,
-                beforeAccessToken = snapshot.accessToken,
-                beforeExpiry = snapshot.accessTokenExpirationTime,
-                refreshRequest = req
-            )
         }
 
+        val (needsRefresh, existingToken, beforeAccessToken, beforeExpiry, refreshRequest) = snapshotInfo
         val (freshToken, updatedState) = if (!needsRefresh && !existingToken.isNullOrBlank()) {
             existingToken to null
         } else {
@@ -382,15 +431,17 @@ class GoogleAuthManager(
                 ?: throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang di Pengaturan.")
             try {
                 val tokenResp = performTokenRequest(req)
-                val updated = synchronized(stateLock) {
-                    if (authEpoch.get() != startEpoch || accountSwitchInProgress) {
-                        throw AuthExpiredException("Sesi akun telah ditutup.")
+                val updated = withContext(ioDispatcher) {
+                    synchronized(stateLock) {
+                        if (authEpoch.get() != startEpoch || accountSwitchInProgress) {
+                            throw AuthExpiredException("Sesi akun telah ditutup.")
+                        }
+                        val current = loadOrCacheStateLocked()
+                            ?: throw AuthExpiredException("Sesi akun telah ditutup.")
+                        val copy = AuthState.jsonDeserialize(current.jsonSerializeString())
+                        copy.update(tokenResp, null)
+                        copy
                     }
-                    val current = loadOrCacheStateLocked()
-                        ?: throw AuthExpiredException("Sesi akun telah ditutup.")
-                    val copy = AuthState.jsonDeserialize(current.jsonSerializeString())
-                    copy.update(tokenResp, null)
-                    copy
                 }
                 val newTok = tokenResp.accessToken
                     ?: throw AuthExpiredException("Sesi login kedaluwarsa, silakan login ulang di Pengaturan.")
@@ -402,14 +453,14 @@ class GoogleAuthManager(
                     ex.error in TERMINAL_OAUTH_ERRORS
                 if (isTerminalOAuthError) {
                     val updated = withContext(ioDispatcher) {
-                        synchronized(stateLock) {
+                        val didSave = synchronized(stateLock) {
                             if (authEpoch.get() == startEpoch && !accountSwitchInProgress) {
                                 val current = loadOrCacheStateLocked()
                                 if (current != null) {
                                     val copy = AuthState.jsonDeserialize(current.jsonSerializeString())
                                     copy.update(null as TokenResponse?, ex)
-                                    cachedState = copy
                                     authStore.saveAuthState(copy)
+                                    cachedState = copy
                                     true
                                 } else {
                                     false
@@ -418,9 +469,13 @@ class GoogleAuthManager(
                                 false
                             }
                         }
+                        if (didSave) {
+                            refreshSession()
+                        }
+                        didSave
                     }
-                    if (updated) {
-                        refreshSession()
+                    if (!updated) {
+                        // Already cleared or switched concurrently.
                     }
                 }
                 throw AuthExpiredException(
@@ -447,8 +502,8 @@ class GoogleAuthManager(
             withContext(ioDispatcher) {
                 synchronized(stateLock) {
                     if (authEpoch.get() == startEpoch) {
-                        cachedState = updatedState
                         authStore.saveAuthState(updatedState)
+                        cachedState = updatedState
                     }
                 }
             }
@@ -502,29 +557,38 @@ class GoogleAuthManager(
         !accountSwitchInProgress && loadOrCacheStateLocked()?.isAuthorized == true
     }
 
-    suspend fun clearLocalAuthForSignOut(): String? = withContext(NonCancellable + ioDispatcher) {
-        val token = synchronized(stateLock) {
-            authEpoch.incrementAndGet()
-            val state = loadOrCacheStateLocked()
-            val existing = state?.refreshToken ?: state?.accessToken
-            authStore.markPendingAccountDbWipe()
-            authStore.clearAuth()
-            cachedState = null
-            existing
+    suspend fun clearLocalAuthForSignOut(): String? {
+        signOutSeq.incrementAndGet()
+        return sessionTransitionMutex.withLock {
+            withContext(NonCancellable + ioDispatcher) {
+                val token = synchronized(stateLock) {
+                    authEpoch.incrementAndGet()
+                    val state = loadOrCacheStateLocked()
+                    val existing = state?.refreshToken ?: state?.accessToken
+                    authStore.markPendingAccountDbWipe()
+                    authStore.clearAuth()
+                    cachedState = null
+                    existing
+                }
+                refreshSession()
+                token
+            }
         }
-        refreshSession()
-        token
     }
 
     suspend fun revokeTokenBestEffort(token: String?) {
         if (token.isNullOrBlank()) return
         withContext(ioDispatcher) {
-            runCatching {
+            try {
                 val uri = Uri.parse(revokeEndpoint)
-                if (!tokenEndpointPolicy.isAllowed(uri)) return@runCatching
+                if (!tokenEndpointPolicy.isAllowed(uri)) return@withContext
                 val body = FormBody.Builder().add("token", token).build()
                 val req = Request.Builder().url(revokeEndpoint).post(body).build()
                 revokeHttpClient.newCall(req).awaitResponse().close()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Best effort only
             }
         }
     }
@@ -544,21 +608,22 @@ class GoogleAuthManager(
         }
     }
 
-    private fun loadOrCacheState(): AuthState? = synchronized(stateLock) {
-        loadOrCacheStateLocked()
-    }
-
     private fun loadOrCacheStateLocked(): AuthState? {
         return cachedState ?: authStore.loadAuthState()?.also { cachedState = it }
     }
 
-    internal data class IdClaims(val sub: String, val email: String?)
+    internal data class IdClaims(
+        val sub: String,
+        val email: String?,
+        val emailVerified: Boolean = true
+    )
 
     private data class PreviousSessionSnapshot(
         val sub: String?,
         val email: String?,
         val token: String?,
-        val authorized: Boolean
+        val authorized: Boolean,
+        val hasStoredState: Boolean
     )
 
     private data class TokenRefreshSnapshot(
@@ -592,15 +657,16 @@ class GoogleAuthManager(
             throw IllegalStateException("Issuer ID token tidak valid.")
         }
 
+        val azp = obj.optNonBlankString("azp")
         val audRaw = obj.opt("aud")
         val audienceValid = when (audRaw) {
-            is String -> audRaw == expectedClientId
+            is String -> audRaw == expectedClientId && (azp == null || azp == expectedClientId)
             is JSONArray -> {
                 val audiences = (0 until audRaw.length()).mapNotNull {
                     (audRaw.opt(it) as? String)?.trim()?.takeIf { s -> s.isNotEmpty() }
                 }
-                val azp = obj.optNonBlankString("azp")
-                expectedClientId in audiences && (audiences.size == 1 || azp == expectedClientId)
+                expectedClientId in audiences && (audiences.size == 1 || azp == expectedClientId) &&
+                    (azp == null || azp == expectedClientId)
             }
             else -> false
         }
@@ -624,7 +690,8 @@ class GoogleAuthManager(
         val sub = obj.optNonBlankString("sub")
             ?: throw IllegalStateException("Subject (sub) ID token kosong.")
         val email = obj.optNonBlankString("email")
-        return IdClaims(sub = sub, email = email)
+        val emailVerified = obj.opt("email_verified") != false
+        return IdClaims(sub = sub, email = email, emailVerified = emailVerified)
     }
 
     private fun JSONObject.optNonBlankString(key: String): String? =

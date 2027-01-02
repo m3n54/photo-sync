@@ -74,6 +74,7 @@ object ApkInstallerHelper {
         )
     }
 
+    @android.annotation.SuppressLint("InlinedApi")
     @Suppress("DEPRECATION")
     internal fun signingInfoFlags(sdkInt: Int): Int {
         return if (sdkInt >= Build.VERSION_CODES.P) {

@@ -40,7 +40,25 @@ class AccountDataCleaner internal constructor(
     )
 
     private val startupMutex = Mutex()
+    private val dbWriteMutex = Mutex()
     private val startupReadyDeferred = CompletableDeferred<Unit>()
+
+    /**
+     * Serializes non-bus DB writes (such as remote album catalog refresh) against account wipe
+     * and history reset so cleared account rows can never be re-inserted by a racing coroutine.
+     */
+    suspend fun <T> withDbWriteGuard(
+        expectedEpoch: Long,
+        currentEpoch: () -> Long,
+        block: suspend () -> T
+    ): T? = withContext(ioDispatcher) {
+        dbWriteMutex.withLock {
+            if (currentEpoch() != expectedEpoch || authStore.hasPendingAccountDbWipe()) {
+                return@withLock null
+            }
+            block()
+        }
+    }
 
     suspend fun awaitStartupClean(heldBusGeneration: Long? = null) = withContext(ioDispatcher) {
         if (startupReadyDeferred.isCompleted && !authStore.hasPendingAccountDbWipe()) return@withContext
@@ -97,41 +115,58 @@ class AccountDataCleaner internal constructor(
     }
 
     suspend fun wipeAccountData(stopActiveSync: Boolean = true): Boolean = withContext(ioDispatcher) {
-        val isIdle = if (stopActiveSync) {
-            val wasActive = progressBus.isSyncActive()
-            progressBus.requestStop()
-            if (wasActive) {
-                BackupForegroundService.stopBackup(appContext)
-            }
+        BackupForegroundService.clearPendingRequests()
+        val deadlineNanos = System.nanoTime() + SYNC_STOP_WAIT_MS * 1_000_000L
+        var wipeGen: Long? = null
+
+        if (stopActiveSync) {
             AutoBackupScheduler.cancelAll(appContext)
-            progressBus.awaitIdle(SYNC_STOP_WAIT_MS)
+            while (wipeGen == null) {
+                val wasActive = progressBus.isSyncActive()
+                progressBus.requestStop()
+                if (wasActive) {
+                    BackupForegroundService.stopBackup(appContext)
+                }
+                val remainingMs = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+                val isIdle = if (!progressBus.isSyncActive()) true
+                else if (remainingMs > 0L) progressBus.awaitIdle(remainingMs)
+                else false
+                if (!isIdle) break
+                wipeGen = progressBus.tryAcquireGeneration()
+                if (wipeGen == null && System.nanoTime() >= deadlineNanos) break
+            }
         } else {
-            !progressBus.isSyncActive()
+            if (!progressBus.isSyncActive()) {
+                wipeGen = progressBus.tryAcquireGeneration()
+            }
         }
 
-        val wipeGen = if (isIdle) progressBus.tryAcquireGeneration() else null
+        if (wipeGen == null) {
+            BackupNotificationHelper.cancelNotification(appContext)
+            return@withContext false
+        }
+
+        var didResetAll = false
         try {
             clearTablesAtomically()
             BackupNotificationHelper.cancelNotification(appContext)
-
-            if (isIdle && (wipeGen != null || !progressBus.isSyncActive())) {
-                authStore.clearPendingAccountDbWipe()
-                progressBus.resetAll()
-                true
-            } else {
-                false
-            }
+            authStore.clearPendingAccountDbWipe()
+            progressBus.resetAll()
+            didResetAll = true
+            true
         } finally {
-            if (wipeGen != null) {
+            if (!didResetAll) {
                 progressBus.releaseIfGeneration(wipeGen)
             }
         }
     }
 
     private suspend fun clearTablesAtomically() {
-        runInTransaction {
-            syncItemDao.clearAll()
-            folderAlbumDao.clearAll()
+        dbWriteMutex.withLock {
+            runInTransaction {
+                syncItemDao.clearAll()
+                folderAlbumDao.clearAll()
+            }
         }
     }
 

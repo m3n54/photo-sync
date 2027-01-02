@@ -25,6 +25,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +43,8 @@ private enum class BackupTargetMode {
     LIBRARY_ONLY
 }
 
+private const val MAX_DISPLAYED_ALBUM_CHIPS = 40
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BackupTargetPickerDialog(
@@ -52,8 +55,11 @@ fun BackupTargetPickerDialog(
     onDismiss: () -> Unit
 ) {
     val pickerState by albumPickerStateFlow.collectAsStateWithLifecycle()
-    var mode by remember { mutableStateOf(BackupTargetMode.MATCH_LOCAL_FOLDER) }
-    var customAlbumInput by remember { mutableStateOf("") }
+    var modeName by rememberSaveable { mutableStateOf(BackupTargetMode.MATCH_LOCAL_FOLDER.name) }
+    val mode = remember(modeName) {
+        BackupTargetMode.entries.firstOrNull { it.name == modeName } ?: BackupTargetMode.MATCH_LOCAL_FOLDER
+    }
+    var customAlbumInput by rememberSaveable { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
         onRefreshAlbums()
@@ -64,6 +70,15 @@ fun BackupTargetPickerDialog(
         BackupTargetMode.MATCH_LOCAL_FOLDER -> BackupAlbumTarget.MatchLocalFolder
         BackupTargetMode.CUSTOM_ALBUM -> sanitizedCustom?.let { BackupAlbumTarget.CustomAlbum(it) }
         BackupTargetMode.LIBRARY_ONLY -> BackupAlbumTarget.LibraryOnly
+    }
+    val visibleAlbumTitles = remember(pickerState.albumTitles, customAlbumInput) {
+        val query = customAlbumInput.trim()
+        val filtered = if (query.isEmpty()) {
+            pickerState.albumTitles
+        } else {
+            pickerState.albumTitles.filter { it.contains(query, ignoreCase = true) }
+        }
+        filtered.take(MAX_DISPLAYED_ALBUM_CHIPS)
     }
 
     AlertDialog(
@@ -87,14 +102,14 @@ fun BackupTargetPickerDialog(
                     selected = mode == BackupTargetMode.MATCH_LOCAL_FOLDER,
                     title = stringResource(R.string.backup_target_match_folder_title),
                     subtitle = stringResource(R.string.backup_target_match_folder_subtitle),
-                    onClick = { mode = BackupTargetMode.MATCH_LOCAL_FOLDER }
+                    onClick = { modeName = BackupTargetMode.MATCH_LOCAL_FOLDER.name }
                 )
 
                 BackupTargetOptionRow(
                     selected = mode == BackupTargetMode.CUSTOM_ALBUM,
                     title = stringResource(R.string.backup_target_custom_album_title),
                     subtitle = stringResource(R.string.backup_target_custom_album_subtitle),
-                    onClick = { mode = BackupTargetMode.CUSTOM_ALBUM }
+                    onClick = { modeName = BackupTargetMode.CUSTOM_ALBUM.name }
                 )
 
                 if (mode == BackupTargetMode.CUSTOM_ALBUM) {
@@ -107,7 +122,7 @@ fun BackupTargetPickerDialog(
                         if (pickerState.isLoadingRemote) {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
-                        if (pickerState.albumTitles.isNotEmpty()) {
+                        if (visibleAlbumTitles.isNotEmpty()) {
                             Text(
                                 text = stringResource(R.string.backup_target_existing_albums_label),
                                 style = MaterialTheme.typography.labelMedium,
@@ -117,7 +132,7 @@ fun BackupTargetPickerDialog(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                pickerState.albumTitles.forEach { albumTitle ->
+                                visibleAlbumTitles.forEach { albumTitle ->
                                     FilterChip(
                                         selected = sanitizedCustom == albumTitle,
                                         onClick = { customAlbumInput = albumTitle },
@@ -129,9 +144,7 @@ fun BackupTargetPickerDialog(
                         OutlinedTextField(
                             value = customAlbumInput,
                             onValueChange = { next ->
-                                if (next.length <= BackupAlbumTarget.MAX_ALBUM_TITLE_LENGTH) {
-                                    customAlbumInput = next
-                                }
+                                customAlbumInput = next.take(BackupAlbumTarget.MAX_ALBUM_TITLE_LENGTH)
                             },
                             label = { Text(stringResource(R.string.backup_target_album_name_label)) },
                             placeholder = { Text(stringResource(R.string.backup_target_album_name_placeholder)) },
@@ -157,7 +170,7 @@ fun BackupTargetPickerDialog(
                     selected = mode == BackupTargetMode.LIBRARY_ONLY,
                     title = stringResource(R.string.backup_target_library_only_title),
                     subtitle = stringResource(R.string.backup_target_library_only_subtitle),
-                    onClick = { mode = BackupTargetMode.LIBRARY_ONLY }
+                    onClick = { modeName = BackupTargetMode.LIBRARY_ONLY.name }
                 )
             }
         },

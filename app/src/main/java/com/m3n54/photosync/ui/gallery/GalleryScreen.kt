@@ -112,6 +112,7 @@ fun GalleryScreen(
     onFreeUpSpace: (List<LocalMediaItem>) -> Unit,
     onDismissBackupSummary: () -> Unit = {},
     onSetGridColumns: (Int) -> Unit = {},
+    onOpenStorageManager: () -> Unit = {},
     onOpenSettings: () -> Unit
 ) {
     var pendingFreeUpDialog by remember { mutableStateOf<FreeUpDialogState?>(null) }
@@ -147,7 +148,24 @@ fun GalleryScreen(
                         TextButton(onClick = onClearSelection) {
                             Text(stringResource(R.string.action_cancel_count, uiState.selectedIds.size))
                         }
-                    } else {
+                    } else if (hasPermission) {
+                        IconButton(onClick = onOpenStorageManager) {
+                            Box {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_storage_insights),
+                                    contentDescription = stringResource(R.string.action_storage_manager)
+                                )
+                                if (uiState.failedCount > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.error)
+                                    )
+                                }
+                            }
+                        }
                         Box {
                             IconButton(onClick = { showGridMenu = true }) {
                                 Icon(
@@ -265,6 +283,7 @@ fun GalleryScreen(
                 syncProgressFlow = syncProgressFlow,
                 isSignedIn = isSignedIn,
                 isFreeUpInProgress = uiState.isFreeUpInProgress,
+                isRecoveringHistory = uiState.isRecoveringHistory,
                 pendingIds = pendingIds,
                 freeUpTargetsCount = freeUpTargets.size,
                 onStartBackup = {
@@ -440,6 +459,7 @@ private fun GallerySyncHeaderAndActions(
     syncProgressFlow: StateFlow<SyncProgress>,
     isSignedIn: Boolean,
     isFreeUpInProgress: Boolean,
+    isRecoveringHistory: Boolean,
     pendingIds: List<Long>,
     freeUpTargetsCount: Int,
     onStartBackup: () -> Unit,
@@ -493,6 +513,18 @@ private fun GallerySyncHeaderAndActions(
             OutlinedButton(onClick = onStopBackup) {
                 Text(stringResource(R.string.action_stop_backup))
             }
+        }
+    } else if (isRecoveringHistory) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+        ) {
+            Text(
+                stringResource(R.string.sync_recovering_history_banner),
+                style = MaterialTheme.typography.bodySmall
+            )
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+            )
         }
     } else if (progress.authRequired) {
         Card(
@@ -551,7 +583,8 @@ private fun GallerySyncHeaderAndActions(
     ) {
         Button(
             onClick = onStartBackup,
-            enabled = !progress.isRunning && !isFreeUpInProgress && (pendingIds.isNotEmpty() || !isSignedIn),
+            enabled = !progress.isRunning && !isFreeUpInProgress && !isRecoveringHistory &&
+                (pendingIds.isNotEmpty() || !isSignedIn),
             modifier = Modifier.weight(1f)
         ) {
             Icon(
@@ -568,7 +601,7 @@ private fun GallerySyncHeaderAndActions(
 
         OutlinedButton(
             onClick = onOpenFreeUpDialog,
-            enabled = freeUpTargetsCount > 0 && !progress.isRunning && !isFreeUpInProgress
+            enabled = freeUpTargetsCount > 0 && !progress.isRunning && !isFreeUpInProgress && !isRecoveringHistory
         ) {
             Icon(
                 painterResource(R.drawable.ic_delete_sweep),
@@ -592,14 +625,16 @@ private fun MediaGridTile(
     onLongClick: () -> Unit
 ) {
     val context = LocalContext.current
-    val request = remember(entry.media.contentUri, entry.media.isVideo) {
+    val request = remember(entry.media.mediaStoreId, entry.media.dateModifiedSec, entry.media.isVideo) {
         ImageRequest.Builder(context)
             .data(entry.media.contentUri)
+            .size(512, 512)
+            .memoryCacheKey("grid_${entry.media.mediaStoreId}_${entry.media.dateModifiedSec}")
             .apply { if (entry.media.isVideo) videoFrameMillis(500) }
-            .crossfade(true)
+            .crossfade(false)
             .build()
     }
-    val shape = RoundedCornerShape(metrics.cornerRadius)
+    val shape = remember(metrics.cornerRadius) { RoundedCornerShape(metrics.cornerRadius) }
 
     Box(
         modifier = modifier

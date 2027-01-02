@@ -79,7 +79,6 @@ class MediaStoreRepository(
         selection: String?,
         selectionArgs: Array<String>?
     ): List<LocalMediaItem> {
-        val results = mutableListOf<LocalMediaItem>()
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,
@@ -87,10 +86,18 @@ class MediaStoreRepository(
             MediaStore.MediaColumns.MIME_TYPE,
             MediaStore.MediaColumns.SIZE,
             "datetaken",
-            MediaStore.MediaColumns.DATE_MODIFIED
+            MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.WIDTH,
+            MediaStore.MediaColumns.HEIGHT
         )
 
+        var results: ArrayList<LocalMediaItem>? = null
         contentResolver.query(collection, projection, selection, selectionArgs, null)?.use { cursor ->
+            val count = cursor.count
+            if (count <= 0) return emptyList()
+            val list = ArrayList<LocalMediaItem>(count)
+            results = list
+
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
             val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
             val bucketCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
@@ -98,6 +105,8 @@ class MediaStoreRepository(
             val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
             val takenCol = cursor.getColumnIndex("datetaken")
             val modCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
+            val widthCol = cursor.getColumnIndex(MediaStore.MediaColumns.WIDTH)
+            val heightCol = cursor.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
 
             val bucketPool = HashMap<String, String>()
             val mimePool = HashMap<String, String>()
@@ -115,8 +124,10 @@ class MediaStoreRepository(
                 val bucket = bucketPool.getOrPut(rawBucket) { rawBucket }
                 val rawMime = cursor.getString(mimeCol)?.takeIf { it.isNotBlank() } ?: defaultMime
                 val mime = mimePool.getOrPut(rawMime) { rawMime }
+                val width = if (widthCol >= 0) cursor.getInt(widthCol).coerceAtLeast(0) else 0
+                val height = if (heightCol >= 0) cursor.getInt(heightCol).coerceAtLeast(0) else 0
 
-                results.add(
+                list.add(
                     LocalMediaItem(
                         mediaStoreId = id,
                         contentUri = ContentUris.withAppendedId(collection, id),
@@ -126,12 +137,14 @@ class MediaStoreRepository(
                         sizeBytes = size,
                         dateTakenMillis = effectiveDate,
                         dateModifiedSec = dateMod,
-                        isVideo = isVideo
+                        isVideo = isVideo,
+                        width = width,
+                        height = height
                     )
                 )
             }
         }
-        return results
+        return results ?: emptyList()
     }
 
     companion object {

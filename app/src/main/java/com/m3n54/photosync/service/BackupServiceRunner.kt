@@ -16,6 +16,7 @@ interface BackupServiceRunner {
         targetIds: Set<Long>,
         acquiredGeneration: Long,
         albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder,
+        requestedEpoch: Long? = null,
         onBeforeCoordinator: () -> Unit,
         onRunningProgress: () -> Unit
     ): Boolean
@@ -40,13 +41,21 @@ class DefaultBackupServiceRunner(
         targetIds: Set<Long>,
         acquiredGeneration: Long,
         albumTarget: BackupAlbumTarget,
+        requestedEpoch: Long?,
         onBeforeCoordinator: () -> Unit,
         onRunningProgress: () -> Unit
     ): Boolean {
         accountDataCleaner.awaitStartupClean(heldBusGeneration = acquiredGeneration)
-        val expectedEpoch = authManager.currentEpoch()
+        val currentEpoch = authManager.currentEpoch()
+        if ((requestedEpoch != null && currentEpoch != requestedEpoch) ||
+            !authManager.isSignedIn() ||
+            progressBus.currentGeneration() != acquiredGeneration
+        ) {
+            return false
+        }
         val selectedMedia = mediaRepo.loadMediaByIds(targetIds)
-        if (authManager.currentEpoch() != expectedEpoch ||
+        if (authManager.currentEpoch() != currentEpoch ||
+            !authManager.isSignedIn() ||
             progressBus.currentGeneration() != acquiredGeneration
         ) {
             return false
@@ -61,7 +70,7 @@ class DefaultBackupServiceRunner(
         onBeforeCoordinator()
         syncRunCoordinator.runWithExistingLock(
             queue = queue,
-            expectedEpoch = expectedEpoch,
+            expectedEpoch = currentEpoch,
             expectedBusGeneration = acquiredGeneration,
             albumTarget = albumTarget,
             onProgressUpdate = { progress ->

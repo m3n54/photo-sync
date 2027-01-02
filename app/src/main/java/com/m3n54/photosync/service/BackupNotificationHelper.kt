@@ -50,6 +50,9 @@ object BackupNotificationHelper {
                     progress.currentFileName
                 )
             }
+            progress.isRunning && progress.currentFileName.isBlank() -> {
+                context.getString(R.string.notif_preparing)
+            }
             progress.isRunning -> {
                 context.getString(
                     R.string.sync_progress_uploading,
@@ -86,6 +89,7 @@ object BackupNotificationHelper {
             .setContentTitle(context.getString(R.string.app_name))
             .setContentText(text)
             .setContentIntent(contentPendingIntent)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setOngoing(isRunning)
             .setAutoCancel(!isRunning)
 

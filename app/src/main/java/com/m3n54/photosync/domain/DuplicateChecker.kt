@@ -9,27 +9,27 @@ import com.m3n54.photosync.data.media.LocalMediaItem
 
 data class DuplicateIndex(
     val recordsById: Map<Long, GallerySyncRecord>,
-    val syncedBucketFingerprints: Set<Pair<String, String>>
+    val syncedFingerprintsByBucket: Map<String, Set<String>>
 ) {
     companion object {
         fun fromRecords(
             records: List<GallerySyncRecord>,
             extraSyncedBucketFingerprints: List<SyncedBucketFingerprint> = emptyList()
         ): DuplicateIndex {
-            val byId = records.associateBy { it.mediaStoreId }
-            val syncedBucketFps = buildSet {
-                records.forEach { rec ->
-                    if (rec.status == SyncStatus.SYNCED || rec.status == SyncStatus.LOCAL_DELETED) {
-                        add(rec.bucketName to rec.fingerprint)
-                    }
+            val byId = HashMap<Long, GallerySyncRecord>(records.size)
+            val byBucket = HashMap<String, MutableSet<String>>()
+            for (rec in records) {
+                byId[rec.mediaStoreId] = rec
+                if (rec.status == SyncStatus.SYNCED || rec.status == SyncStatus.LOCAL_DELETED) {
+                    byBucket.getOrPut(rec.bucketName) { HashSet() }.add(rec.fingerprint)
                 }
-                extraSyncedBucketFingerprints.forEach { item ->
-                    add(item.bucketName to item.fingerprint)
-                }
+            }
+            for (item in extraSyncedBucketFingerprints) {
+                byBucket.getOrPut(item.bucketName) { HashSet() }.add(item.fingerprint)
             }
             return DuplicateIndex(
                 recordsById = byId,
-                syncedBucketFingerprints = syncedBucketFps
+                syncedFingerprintsByBucket = byBucket
             )
         }
 
@@ -65,8 +65,8 @@ object DuplicateChecker {
             if (byId.fingerprint != fingerprint) return false
             return byId.status == SyncStatus.SYNCED || byId.status == SyncStatus.LOCAL_DELETED
         }
-        if (index.syncedBucketFingerprints.isEmpty()) return false
-        return (bucketName to fingerprint) in index.syncedBucketFingerprints
+        val bucketFps = index.syncedFingerprintsByBucket[bucketName] ?: return false
+        return fingerprint in bucketFps
     }
 
     fun isEligibleForFreeUpRecord(

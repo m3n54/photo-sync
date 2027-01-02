@@ -9,6 +9,7 @@ import net.openid.appauth.AuthState
 import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.util.concurrent.atomic.AtomicBoolean
 
 interface AuthStore {
     fun consumeRecoveryFlag(): Boolean
@@ -30,8 +31,7 @@ class EncryptedAuthStore(
 ) : AuthStore {
     private val appContext = context.applicationContext
     private val lock = Any()
-    @Volatile
-    private var recoveredFromCorruption = false
+    private val recoveredFromCorruption = AtomicBoolean(false)
 
     private val flagsPrefs: SharedPreferences by lazy {
         appContext.getSharedPreferences(FLAGS_PREFS_NAME, Context.MODE_PRIVATE)
@@ -71,7 +71,7 @@ class EncryptedAuthStore(
     private fun recoverFromCorruptionLocked() {
         cachedPrefs = null
         wipeCorruptedStore()
-        recoveredFromCorruption = true
+        recoveredFromCorruption.set(true)
         markPendingAccountDbWipe()
     }
 
@@ -111,21 +111,21 @@ class EncryptedAuthStore(
         }
     }
 
-    override fun consumeRecoveryFlag(): Boolean {
-        val wasRecovered = recoveredFromCorruption
-        recoveredFromCorruption = false
-        return wasRecovered
-    }
+    override fun consumeRecoveryFlag(): Boolean = recoveredFromCorruption.getAndSet(false)
 
     // Synchronous commit is required so crash/process-death preserves account isolation markers.
     @SuppressLint("ApplySharedPref")
     override fun markPendingAccountDbWipe() {
-        flagsPrefs.edit().putBoolean(KEY_PENDING_ACCOUNT_DB_WIPE, true).commit()
+        if (!flagsPrefs.edit().putBoolean(KEY_PENDING_ACCOUNT_DB_WIPE, true).commit()) {
+            throw IOException("Gagal menyimpan penanda pembersihan akun.")
+        }
     }
 
     @SuppressLint("ApplySharedPref")
     override fun clearPendingAccountDbWipe() {
-        flagsPrefs.edit().remove(KEY_PENDING_ACCOUNT_DB_WIPE).commit()
+        if (!flagsPrefs.edit().remove(KEY_PENDING_ACCOUNT_DB_WIPE).commit()) {
+            throw IOException("Gagal menghapus penanda pembersihan akun.")
+        }
     }
 
     override fun hasPendingAccountDbWipe(): Boolean {
@@ -136,19 +136,22 @@ class EncryptedAuthStore(
     override fun saveSession(state: AuthState, email: String?, sub: String?) {
         synchronized(lock) {
             withPrefsWriteRecoveryLocked { prefs ->
-                prefs.edit()
+                val ok = prefs.edit()
                     .putString(KEY_AUTH_STATE, state.jsonSerializeString())
                     .putString(KEY_USER_EMAIL, email)
                     .putString(KEY_ACCOUNT_SUB, sub)
                     .commit()
+                if (!ok) throw IOException("Gagal menyimpan sesi login terenkripsi.")
             }
         }
     }
 
+    @SuppressLint("ApplySharedPref")
     override fun saveAuthState(state: AuthState) {
         synchronized(lock) {
             withPrefsWriteRecoveryLocked { prefs ->
-                prefs.edit().putString(KEY_AUTH_STATE, state.jsonSerializeString()).apply()
+                val ok = prefs.edit().putString(KEY_AUTH_STATE, state.jsonSerializeString()).commit()
+                if (!ok) throw IOException("Gagal menyimpan token login terenkripsi.")
             }
         }
     }
@@ -188,11 +191,12 @@ class EncryptedAuthStore(
     override fun clearAuth() {
         synchronized(lock) {
             withPrefsWriteRecoveryLocked { prefs ->
-                prefs.edit()
+                val ok = prefs.edit()
                     .remove(KEY_AUTH_STATE)
                     .remove(KEY_USER_EMAIL)
                     .remove(KEY_ACCOUNT_SUB)
                     .commit()
+                if (!ok) throw IOException("Gagal membersihkan sesi login terenkripsi.")
             }
         }
     }

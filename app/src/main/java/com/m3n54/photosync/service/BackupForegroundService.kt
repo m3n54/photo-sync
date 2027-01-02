@@ -63,6 +63,7 @@ class BackupForegroundService : Service() {
             val pendingRequest = if (requestId >= 0L) pendingRequests.remove(requestId) else null
             val targetIds = pendingRequest?.mediaIds.orEmpty()
             val albumTarget = pendingRequest?.albumTarget ?: BackupAlbumTarget.MatchLocalFolder
+            val requestedEpoch = pendingRequest?.requestedEpoch
 
             if (activeJob.get()?.let { !it.isCompleted } == true) {
                 // Do not disturb active sync notification or call stopSelf(latestStartId)
@@ -115,6 +116,7 @@ class BackupForegroundService : Service() {
                         targetIds = targetIds,
                         acquiredGeneration = acquiredGeneration,
                         albumTarget = albumTarget,
+                        requestedEpoch = requestedEpoch,
                         onBeforeCoordinator = { handedOff.set(true) },
                         onRunningProgress = { renewWakeLockIfDue(wakeLock) }
                     )
@@ -196,15 +198,13 @@ class BackupForegroundService : Service() {
     }
 
     private fun acquireWifiLock(): WifiManager.WifiLock? {
+        // On API 29+, Android keeps Wi-Fi active during TCP transfers; WIFI_MODE_FULL_LOW_LATENCY
+        // disables Wi-Fi power-save unnecessarily for bulk uploads.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return null
         return runCatching {
             val wm = applicationContext.getSystemService(WifiManager::class.java)
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
-            }
-            wm.createWifiLock(mode, "PhotoSync:BackupWifiLock").apply {
+            @Suppress("DEPRECATION")
+            wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "PhotoSync:BackupWifiLock").apply {
                 setReferenceCounted(false)
                 acquire()
             }
@@ -221,7 +221,8 @@ class BackupForegroundService : Service() {
 
         internal data class PendingBackupRequest(
             val mediaIds: Set<Long>,
-            val albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder
+            val albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder,
+            val requestedEpoch: Long? = null
         )
 
         private val requestIdGenerator = AtomicLong(1L)
@@ -230,23 +231,25 @@ class BackupForegroundService : Service() {
         fun startBackup(
             context: Context,
             mediaIds: List<Long>,
-            albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder
-        ) {
-            if (mediaIds.isEmpty()) return
-            enqueueAndStart(context, mediaIds.toSet(), albumTarget)
+            albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder,
+            requestedEpoch: Long? = null
+        ): Boolean {
+            if (mediaIds.isEmpty()) return false
+            return enqueueAndStart(context, mediaIds.toSet(), albumTarget, requestedEpoch)
         }
 
         internal fun enqueueRequestForIntent(
             context: Context,
             targetSet: Set<Long>,
-            albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder
+            albumTarget: BackupAlbumTarget = BackupAlbumTarget.MatchLocalFolder,
+            requestedEpoch: Long? = null
         ): Pair<Long, Intent> {
             while (pendingRequests.size >= MAX_QUEUED_REQUESTS) {
                 val oldestKey = pendingRequests.keys.minOrNull() ?: break
                 pendingRequests.remove(oldestKey)
             }
             val reqId = requestIdGenerator.getAndIncrement()
-            pendingRequests[reqId] = PendingBackupRequest(targetSet, albumTarget)
+            pendingRequests[reqId] = PendingBackupRequest(targetSet, albumTarget, requestedEpoch)
             val intent = Intent(context, BackupForegroundService::class.java)
                 .putExtra(EXTRA_REQUEST_ID, reqId)
             return reqId to intent
@@ -261,17 +264,21 @@ class BackupForegroundService : Service() {
         private fun enqueueAndStart(
             context: Context,
             targetSet: Set<Long>,
-            albumTarget: BackupAlbumTarget
-        ) {
-            val (reqId, intent) = enqueueRequestForIntent(context, targetSet, albumTarget)
-            try {
+            albumTarget: BackupAlbumTarget,
+            requestedEpoch: Long?
+        ): Boolean {
+            val (reqId, intent) = enqueueRequestForIntent(context, targetSet, albumTarget, requestedEpoch)
+            return try {
                 val component = context.startForegroundService(intent)
                 if (component == null) {
                     pendingRequests.remove(reqId)
+                    false
+                } else {
+                    true
                 }
-            } catch (err: Exception) {
+            } catch (_: Exception) {
                 pendingRequests.remove(reqId)
-                throw err
+                false
             }
         }
 
@@ -283,18 +290,22 @@ class BackupForegroundService : Service() {
 
         private val backgroundStopScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        fun stopActiveUserBackup(context: Context) {
+        fun stopActiveUserBackup(context: Context, onComplete: (() -> Unit)? = null) {
             val appContext = context.applicationContext
             val bus = (appContext as? BackupServiceHost)?.backupProgressBus()
             val wasActive = bus?.isSyncActive() == true
             bus?.requestStop()
-            backgroundStopScope.launch {
-                runCatching {
-                    AutoBackupScheduler.cancelOneTime(appContext)
-                }
-            }
             if (!wasActive) {
                 BackupNotificationHelper.cancelNotification(appContext)
+            }
+            backgroundStopScope.launch {
+                try {
+                    runCatching {
+                        AutoBackupScheduler.cancelOneTime(appContext)
+                    }
+                } finally {
+                    onComplete?.invoke()
+                }
             }
         }
     }

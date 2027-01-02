@@ -30,6 +30,7 @@ class AutoBackupWorker(
     private val syncRunCoordinator: SyncRunCoordinator,
     private val progressBus: BackupProgressBus,
     private val onBeforeReadDb: suspend () -> Unit = {},
+    private val onBeforeReadDbWithGeneration: (suspend (Long) -> Unit)? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : CoroutineWorker(appContext, params) {
 
@@ -54,22 +55,34 @@ class AutoBackupWorker(
     }
 
     override suspend fun doWork(): Result {
-        onBeforeReadDb()
-        val isSignedIn = withContext(ioDispatcher) { authManager.isSignedIn() }
-        if (!isSignedIn) return Result.success()
         if (!MediaPermissionsHelper.hasMediaPermissions(applicationContext)) return Result.success()
 
-        val acquiredGeneration = progressBus.tryAcquireForBackup()
+        val acquiredGeneration = progressBus.tryAcquireGeneration()
             ?: return if (runAttemptCount >= MAX_RETRY_ATTEMPTS) Result.failure() else Result.retry()
-        val expectedEpoch = authManager.currentEpoch()
         val workerJob = currentCoroutineContext().job
         progressBus.registerStopTarget(workerJob)
 
         var handedOffToCoordinator = false
         return try {
+            val genHook = onBeforeReadDbWithGeneration
+            if (genHook != null) {
+                genHook(acquiredGeneration)
+            } else {
+                onBeforeReadDb()
+            }
+            val expectedEpoch = authManager.currentEpoch()
+            val isSignedIn = withContext(ioDispatcher) { authManager.isSignedIn() }
+            if (!isSignedIn ||
+                authManager.currentEpoch() != expectedEpoch ||
+                progressBus.currentGeneration() != acquiredGeneration
+            ) {
+                return Result.success()
+            }
+
             val settings = prefsStore.currentSettings()
             val media = mediaCacheRepo.refresh(force = true)
             if (authManager.currentEpoch() != expectedEpoch ||
+                !withContext(ioDispatcher) { authManager.isSignedIn() } ||
                 progressBus.currentGeneration() != acquiredGeneration
             ) {
                 return Result.success()
@@ -80,6 +93,10 @@ class AutoBackupWorker(
                 return Result.success()
             }
 
+            progressBus.updateIfGeneration(
+                acquiredGeneration,
+                com.m3n54.photosync.domain.SyncProgress(isRunning = true, totalCount = queue.size)
+            )
             try {
                 setForeground(getForegroundInfo())
             } catch (ce: CancellationException) {
@@ -108,6 +125,7 @@ class AutoBackupWorker(
             if (!handedOffToCoordinator) {
                 progressBus.releaseIfGeneration(acquiredGeneration)
             }
+            mediaCacheRepo.clearIfUnused()
         }
     }
 

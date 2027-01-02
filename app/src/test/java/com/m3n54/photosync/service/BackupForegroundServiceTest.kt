@@ -33,6 +33,7 @@ class FakeBackupHostApplication : Application(), BackupServiceHost {
             targetIds: Set<Long>,
             acquiredGeneration: Long,
             albumTarget: BackupAlbumTarget,
+            requestedEpoch: Long?,
             onBeforeCoordinator: () -> Unit,
             onRunningProgress: () -> Unit
         ): Boolean = false
@@ -79,6 +80,7 @@ class BackupForegroundServiceTest {
                 targetIds: Set<Long>,
                 acquiredGeneration: Long,
                 albumTarget: BackupAlbumTarget,
+                requestedEpoch: Long?,
                 onBeforeCoordinator: () -> Unit,
                 onRunningProgress: () -> Unit
             ): Boolean = block(targetIds, onBeforeCoordinator)
@@ -347,6 +349,7 @@ class BackupForegroundServiceTest {
                 targetIds: Set<Long>,
                 acquiredGeneration: Long,
                 albumTarget: BackupAlbumTarget,
+                requestedEpoch: Long?,
                 onBeforeCoordinator: () -> Unit,
                 onRunningProgress: () -> Unit
             ): Boolean {

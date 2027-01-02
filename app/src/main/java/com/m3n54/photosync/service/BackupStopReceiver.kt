@@ -7,7 +7,14 @@ import android.content.Intent
 class BackupStopReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_STOP_USER_BACKUP) return
-        BackupForegroundService.stopActiveUserBackup(context.applicationContext)
+        val pendingResult = goAsync()
+        if (pendingResult != null) {
+            BackupForegroundService.stopActiveUserBackup(context.applicationContext) {
+                pendingResult.finish()
+            }
+        } else {
+            BackupForegroundService.stopActiveUserBackup(context.applicationContext)
+        }
     }
 
     companion object {

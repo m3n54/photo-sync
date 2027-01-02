@@ -802,4 +802,119 @@ class SettingsViewModelTest {
         vm.viewModelScope.cancel()
         auth.dispose()
     }
+
+    @Test
+    fun recoverBackupHistoryReportsFreeUpReadyCountAndSurvivesSettingsNavigation() = runTest {
+        val store = InMemoryAuthStore()
+        val auth = GoogleAuthManager(
+            context = app,
+            authStore = store,
+            httpClient = OkHttpClient(),
+            ioDispatcher = dispatcher,
+            tokenEndpointPolicy = LoopbackTokenEndpointPolicy
+        )
+        val item = com.m3n54.photosync.data.media.LocalMediaItem(
+            mediaStoreId = 7L,
+            contentUri = Uri.parse("content://media/7"),
+            displayName = "IMG_7.jpg",
+            bucketName = "Camera",
+            mimeType = "image/jpeg",
+            sizeBytes = 500L,
+            dateTakenMillis = 1_700_000_000_000L,
+            dateModifiedSec = 1_700_000_005L,
+            isVideo = false,
+            width = 4000,
+            height = 3000
+        )
+        val gate = CompletableDeferred<Unit>()
+        val recovery = com.m3n54.photosync.service.BackupHistoryRecovery(
+            tokenProvider = object : com.m3n54.photosync.domain.AuthTokenProvider {
+                override fun currentEpoch(): Long = 1L
+                override suspend fun <T> withFreshAccessToken(block: suspend (String) -> T): T = block("tok")
+            },
+            apiClient = object : com.m3n54.photosync.domain.PhotosRemoteGateway {
+                override suspend fun uploadResumable(
+                    accessToken: String,
+                    contentUri: Uri,
+                    fileName: String,
+                    mimeType: String,
+                    sizeBytes: Long,
+                    onProgress: (Long, Long) -> Unit
+                ) = throw UnsupportedOperationException()
+
+                override suspend fun listAppAlbums(accessToken: String) = emptyList<com.m3n54.photosync.domain.RemoteAlbumInfo>()
+                override suspend fun createAlbum(accessToken: String, title: String) = throw UnsupportedOperationException()
+                override suspend fun batchCreateMediaItems(
+                    accessToken: String,
+                    albumId: String?,
+                    items: List<com.m3n54.photosync.domain.BatchUploadItem>
+                ) = throw UnsupportedOperationException()
+
+                override suspend fun listAppMediaItems(accessToken: String): List<com.m3n54.photosync.domain.RemoteMediaInfo> {
+                    gate.await()
+                    return listOf(
+                        com.m3n54.photosync.domain.RemoteMediaInfo(
+                            id = "r7",
+                            fileName = "IMG_7.jpg",
+                            mimeType = "image/jpeg",
+                            creationTimeMillis = 1_700_000_000_000L,
+                            width = 4000,
+                            height = 3000
+                        )
+                    )
+                }
+            },
+            loadLocalMedia = { listOf(item) },
+            syncItemDao = db.syncItemDao(),
+            progressBus = progressBus,
+            hashContent = { _, _ -> "sha-7" },
+            ioDispatcher = dispatcher
+        )
+        val externalScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + dispatcher)
+        val vm = SettingsViewModel(
+            appContext = app,
+            authManager = auth,
+            authStore = store,
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher), dispatcher),
+            progressBus = progressBus,
+            accountDataCleaner = AccountDataCleaner(app, store, db, progressBus, dispatcher),
+            historyRecovery = recovery,
+            recoveryScope = externalScope,
+            ioDispatcher = dispatcher
+        )
+
+        vm.recoverBackupHistory()
+        assertTrue(vm.uiState.value.isRecoveringHistory)
+
+        // Simulate user pressing Back from Settings before recovery finishes (must not leak old VM).
+        vm.viewModelScope.cancel()
+        gate.complete(Unit)
+
+        val rows = db.syncItemDao().getAll()
+        assertEquals(1, rows.size)
+        assertEquals("sha-7", rows.single().contentSha256)
+        assertFalse(recovery.isRecovering.value)
+        assertNull(vm.uiState.value.statusMessage)
+
+        // Re-opening Settings delivers the buffered completion summary and consumes lastEvent.
+        val reopenedVm = SettingsViewModel(
+            appContext = app,
+            authManager = auth,
+            authStore = store,
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, dispatcher), dispatcher),
+            progressBus = progressBus,
+            accountDataCleaner = AccountDataCleaner(app, store, db, progressBus, dispatcher),
+            historyRecovery = recovery,
+            recoveryScope = externalScope,
+            ioDispatcher = dispatcher
+        )
+        assertTrue(reopenedVm.uiState.value.statusMessage.orEmpty().contains("1 siap Free Up Space"))
+        assertNull(recovery.lastEvent.value)
+
+        reopenedVm.viewModelScope.cancel()
+        externalScope.cancel()
+        auth.dispose()
+    }
 }

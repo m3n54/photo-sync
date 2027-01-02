@@ -11,10 +11,12 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      apk_sha256: ${{ steps.verify_apk.outputs.apk_sha256 }}
 
     steps:
       - name: Checkout repository
@@ -114,6 +116,7 @@ jobs:
             --no-daemon
 
       - name: Verify APK signature, manifest metadata, and prepare versioned artifacts
+        id: verify_apk
         shell: bash
         env:
           EXPECTED_RELEASE_CERT_SHA256: ${{ secrets.EXPECTED_RELEASE_CERT_SHA256 }}
@@ -130,18 +133,24 @@ jobs:
             echo "Release APK is not verified with APK Signature Scheme v2" >&2
             exit 1
           fi
+          if grep -Eq "^Signer #2 " <<< "$CERT_OUT"; then
+            echo "Release APK must have exactly one signing certificate (multiple signers detected)" >&2
+            exit 1
+          fi
 
           ACTUAL_CERT_SHA256="$(printf '%s\n' "$CERT_OUT" | awk '/^(Signer #1|V[0-9.]+ Signer:) certificate SHA-256 digest:/ { print tolower($NF); exit }')"
           if [[ -z "$ACTUAL_CERT_SHA256" ]]; then
             echo "Unable to parse signer certificate SHA-256 digest from apksigner output" >&2
             exit 1
           fi
-          if [[ -n "${EXPECTED_RELEASE_CERT_SHA256//[[:space:]]/}" ]]; then
-            EXPECTED_NORM="$(printf '%s' "$EXPECTED_RELEASE_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
-            if [[ "$ACTUAL_CERT_SHA256" != "$EXPECTED_NORM" ]]; then
-              echo "APK signing certificate SHA-256 mismatch! expected=$EXPECTED_NORM actual=$ACTUAL_CERT_SHA256" >&2
-              exit 1
-            fi
+          EXPECTED_NORM="$(printf '%s' "$EXPECTED_RELEASE_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "$EXPECTED_NORM" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Missing or invalid EXPECTED_RELEASE_CERT_SHA256 (fail-closed)" >&2
+            exit 1
+          fi
+          if [[ "$ACTUAL_CERT_SHA256" != "$EXPECTED_NORM" ]]; then
+            echo "APK signing certificate SHA-256 mismatch! expected=$EXPECTED_NORM actual=$ACTUAL_CERT_SHA256" >&2
+            exit 1
           fi
 
           AAPT2="$(find "${ANDROID_HOME}/build-tools" -name aapt2 -type f | sort -V | tail -n 1)"
@@ -163,6 +172,12 @@ jobs:
           VERSIONED_APK="photo-sync-${{ steps.version.outputs.tag }}.apk"
           cp "$APK_PATH" "release-artifacts/${VERSIONED_APK}"
           (cd release-artifacts && sha256sum "${VERSIONED_APK}" > "${VERSIONED_APK}.sha256")
+          APK_SHA256="$(awk '{print tolower($1)}' "release-artifacts/${VERSIONED_APK}.sha256")"
+          if [[ ! "$APK_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Failed to compute valid APK SHA-256 digest" >&2
+            exit 1
+          fi
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
 
       - name: Upload verified release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -179,6 +194,7 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
 
@@ -191,9 +207,17 @@ jobs:
 
       - name: Re-verify artifact SHA-256 checksum before publishing
         shell: bash
+        env:
+          EXPECTED_APK_SHA256: ${{ needs.build.outputs.apk_sha256 }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           cd release-artifacts
-          sha256sum -c "photo-sync-${{ needs.build.outputs.tag }}.apk.sha256"
+          sha256sum -c "photo-sync-${TAG}.apk.sha256"
+          ACTUAL_SHA256="$(sha256sum "photo-sync-${TAG}.apk" | awk '{print tolower($1)}')"
+          if [[ ! "$EXPECTED_APK_SHA256" =~ ^[0-9a-f]{64}$ || "$ACTUAL_SHA256" != "$EXPECTED_APK_SHA256" ]]; then
+            echo "Cross-job APK SHA-256 mismatch! expected=${EXPECTED_APK_SHA256} actual=${ACTUAL_SHA256}" >&2
+            exit 1
+          fi
 
       - name: Create GitHub Release and upload APK
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2

@@ -58,18 +58,26 @@ class GalleryViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun sampleItem(id: Long, bucket: String, sizeBytes: Long = 1024L, isVideo: Boolean = false) =
-        LocalMediaItem(
-            mediaStoreId = id,
-            contentUri = Uri.parse("content://media/$id"),
-            displayName = "file_$id.jpg",
-            bucketName = bucket,
-            mimeType = if (isVideo) "video/mp4" else "image/jpeg",
-            sizeBytes = sizeBytes,
-            dateTakenMillis = 1700000000000L + id,
-            dateModifiedSec = 1700000000L,
-            isVideo = isVideo
-        )
+    private fun sampleItem(
+        id: Long,
+        bucket: String,
+        sizeBytes: Long = 1024L,
+        isVideo: Boolean = false,
+        width: Int = 4000,
+        height: Int = 3000
+    ) = LocalMediaItem(
+        mediaStoreId = id,
+        contentUri = Uri.parse("content://media/$id"),
+        displayName = "file_$id.jpg",
+        bucketName = bucket,
+        mimeType = if (isVideo) "video/mp4" else "image/jpeg",
+        sizeBytes = sizeBytes,
+        dateTakenMillis = 1700000000000L + id,
+        dateModifiedSec = 1700000000L,
+        isVideo = isVideo,
+        width = width,
+        height = height
+    )
 
     private fun registerFakeMediaProvider(itemsProvider: () -> List<LocalMediaItem>) {
         val provider = object : ContentProvider() {
@@ -88,7 +96,9 @@ class GalleryViewModelTest {
                     MediaStore.MediaColumns.MIME_TYPE,
                     MediaStore.MediaColumns.SIZE,
                     "datetaken",
-                    MediaStore.MediaColumns.DATE_MODIFIED
+                    MediaStore.MediaColumns.DATE_MODIFIED,
+                    MediaStore.MediaColumns.WIDTH,
+                    MediaStore.MediaColumns.HEIGHT
                 )
                 val cursor = MatrixCursor(cols)
                 val requestedIds = selectionArgs?.mapNotNull { it.toLongOrNull() }?.toSet()
@@ -105,7 +115,9 @@ class GalleryViewModelTest {
                                     item.mimeType,
                                     item.sizeBytes,
                                     item.dateTakenMillis,
-                                    item.dateModifiedSec
+                                    item.dateModifiedSec,
+                                    item.width,
+                                    item.height
                                 )
                             )
                         }
@@ -533,6 +545,7 @@ class GalleryViewModelTest {
             onStartBackupAction = { ids, target ->
                 startedIds = ids
                 startedTarget = target
+                true
             },
             authEpochProvider = { epoch },
             ioDispatcher = testDispatcher,
@@ -560,6 +573,188 @@ class GalleryViewModelTest {
             assertFalse("Account Lain" in dbTitles)
         } finally {
             collectJob.cancel()
+            vm.viewModelScope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun backupHistoryRecoveryImmediatelyUpdatesGalleryFreeUpTargets() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val item1 = sampleItem(101L, "Camera", sizeBytes = 4096L)
+        val item2 = sampleItem(102L, "Camera", sizeBytes = 2048L)
+        registerFakeMediaProvider(listOf(item1, item2))
+
+        val db = buildInMemoryDb(app)
+        val mediaRepo = MediaStoreRepository(app.contentResolver, ioDispatcher = testDispatcher)
+        val cacheRepo = MediaCacheRepository(mediaRepo, ioDispatcher = testDispatcher)
+        val bus = com.m3n54.photosync.service.BackupProgressBus()
+        val recovery = com.m3n54.photosync.service.BackupHistoryRecovery(
+            tokenProvider = object : com.m3n54.photosync.domain.AuthTokenProvider {
+                override fun currentEpoch(): Long = 1L
+                override suspend fun <T> withFreshAccessToken(block: suspend (String) -> T): T = block("tok")
+            },
+            apiClient = object : com.m3n54.photosync.domain.PhotosRemoteGateway {
+                override suspend fun uploadResumable(
+                    accessToken: String,
+                    contentUri: Uri,
+                    fileName: String,
+                    mimeType: String,
+                    sizeBytes: Long,
+                    onProgress: (Long, Long) -> Unit
+                ) = throw UnsupportedOperationException()
+
+                override suspend fun listAppAlbums(accessToken: String) = emptyList<RemoteAlbumInfo>()
+                override suspend fun createAlbum(accessToken: String, title: String) = throw UnsupportedOperationException()
+                override suspend fun batchCreateMediaItems(
+                    accessToken: String,
+                    albumId: String?,
+                    items: List<com.m3n54.photosync.domain.BatchUploadItem>
+                ) = throw UnsupportedOperationException()
+
+                override suspend fun listAppMediaItems(accessToken: String) = listOf(
+                    com.m3n54.photosync.domain.RemoteMediaInfo(
+                        id = "remote-101",
+                        fileName = item1.displayName,
+                        mimeType = item1.mimeType,
+                        creationTimeMillis = item1.dateTakenMillis,
+                        width = item1.width,
+                        height = item1.height
+                    )
+                )
+            },
+            loadLocalMedia = { cacheRepo.refresh(force = true) },
+            syncItemDao = db.syncItemDao(),
+            progressBus = bus,
+            hashContent = { uri, _ -> "verified-sha-${uri.lastPathSegment}" },
+            ioDispatcher = testDispatcher
+        )
+
+        val vm = GalleryViewModel(
+            savedStateHandle = SavedStateHandle(),
+            syncItemDao = db.syncItemDao(),
+            mediaCacheRepo = cacheRepo,
+            mediaRepo = mediaRepo,
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            contentResolver = app.contentResolver,
+            progressBus = bus,
+            isRecoveringHistorySource = recovery.isRecovering,
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher
+        )
+        val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.uiState.collect {}
+        }
+        try {
+            vm.refreshGallery()
+            val before = vm.uiState.first { it.items.size == 2 }
+            assertTrue(before.activeFreeUpTargets.isEmpty())
+            assertEquals(listOf(102L, 101L), before.pendingBackupIds)
+
+            val res = recovery.recover()
+            assertEquals(
+                com.m3n54.photosync.service.BackupRecoveryResult.Recovered(
+                    remoteCount = 1,
+                    recoveredCount = 1,
+                    freeUpReadyCount = 1
+                ),
+                res
+            )
+
+            val after = vm.uiState.first { it.activeFreeUpTargets.size == 1 }
+            assertEquals(listOf(101L), after.activeFreeUpTargets.map { it.mediaStoreId })
+            assertEquals(4096L, after.activeFreeUpBytes)
+            assertEquals(listOf(102L), after.pendingBackupIds)
+            assertTrue(after.items.first { it.media.mediaStoreId == 101L }.canDeleteLocal)
+            assertFalse(after.items.first { it.media.mediaStoreId == 102L }.canDeleteLocal)
+            assertFalse(after.isRecoveringHistory)
+        } finally {
+            collectJob.cancel()
+            vm.viewModelScope.cancel()
+            bus.resetAll()
+            db.close()
+        }
+    }
+
+    @Test
+    fun startBackupFailurePreservesSelectionAndEmitsFailureToast() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        registerFakeMediaProvider(listOf(sampleItem(10L, "Camera")))
+        val db = buildInMemoryDb(app)
+        val mediaRepo = MediaStoreRepository(app.contentResolver, testDispatcher)
+        val vm = GalleryViewModel(
+            savedStateHandle = SavedStateHandle(),
+            syncItemDao = db.syncItemDao(),
+            mediaCacheRepo = MediaCacheRepository(mediaRepo, testDispatcher),
+            mediaRepo = mediaRepo,
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            contentResolver = app.contentResolver,
+            onStartBackupAction = { _, _ -> false },
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher
+        )
+        val uiJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.uiState.collect {}
+        }
+        val toasts = mutableListOf<FreeUpEvent>()
+        val toastJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.freeUpEvents.collect { toasts.add(it) }
+        }
+        try {
+            vm.refreshGallery()
+            vm.uiState.first { it.items.size == 1 }
+            vm.toggleSelection(10L)
+            val selected = vm.uiState.first { 10L in it.selectedIds }
+            assertEquals(setOf(10L), selected.selectedIds)
+
+            vm.startBackup(
+                ids = listOf(10L),
+                albumTarget = BackupAlbumTarget.MatchLocalFolder,
+                clearCurrentSelection = true
+            )
+
+            assertEquals(setOf(10L), vm.uiState.value.selectedIds)
+            assertEquals(
+                listOf(FreeUpEvent.ShowToast(com.m3n54.photosync.R.string.sync_start_failed)),
+                toasts
+            )
+        } finally {
+            uiJob.cancel()
+            toastJob.cancel()
+            vm.viewModelScope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun refreshAvailableAlbumsPreservesExistingAlbumIdWhenDuplicateRemoteTitlesExist() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val db = buildInMemoryDb(app)
+        db.folderAlbumDao().upsert(FolderAlbumEntity("Camera", "alb-existing", "Camera", 10L))
+
+        val vm = GalleryViewModel(
+            savedStateHandle = SavedStateHandle(),
+            syncItemDao = db.syncItemDao(),
+            mediaCacheRepo = MediaCacheRepository(MediaStoreRepository(app.contentResolver, testDispatcher), testDispatcher),
+            mediaRepo = MediaStoreRepository(app.contentResolver, testDispatcher),
+            prefsStore = SyncPreferencesStore.getInstance(app),
+            contentResolver = app.contentResolver,
+            folderAlbumDao = db.folderAlbumDao(),
+            fetchRemoteAppAlbums = {
+                listOf(
+                    RemoteAlbumInfo("alb-duplicate-new", "Camera"),
+                    RemoteAlbumInfo("alb-existing", "Camera")
+                )
+            },
+            authEpochProvider = { 1L },
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher
+        )
+        try {
+            vm.refreshAvailableAlbums()
+            val saved = db.folderAlbumDao().getByBucket("Camera")
+            assertEquals("alb-existing", saved?.googleAlbumId)
+        } finally {
             vm.viewModelScope.cancel()
             db.close()
         }

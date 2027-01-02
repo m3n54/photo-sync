@@ -15,6 +15,7 @@ import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -840,5 +841,28 @@ class AppUpdateClientTest {
         assertTrue(cancelled)
         assertEquals(5L, dest.length())
         assertFalse(dest.parentFile?.listFiles()?.any { it.name.endsWith(".part") } == true)
+    }
+
+    @Test
+    fun parseSha256DigestBindsToExpectedFilenameInMultiLineChecksumFile() {
+        val shaA = "a".repeat(64)
+        val shaB = "b".repeat(64)
+        val multiLine = """
+            $shaA  other-release.apk
+            $shaB  *./photo-sync-v1.2.0.apk
+        """.trimIndent()
+
+        assertEquals(
+            shaB,
+            AppUpdateClient.parseSha256Digest(multiLine, expectedFileName = "photo-sync-v1.2.0.apk")
+        )
+        assertNull(
+            AppUpdateClient.parseSha256Digest(multiLine, expectedFileName = "photo-sync-v9.9.9.apk")
+        )
+        // Single bare hash still accepted
+        assertEquals(
+            shaA,
+            AppUpdateClient.parseSha256Digest(shaA, expectedFileName = "photo-sync-v1.2.0.apk")
+        )
     }
 }

@@ -75,7 +75,7 @@ class PhotoSyncApp : Application(), ImageLoaderFactory, Configuration.Provider, 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
-            container.trimMediaCacheIfUnused()
+            container.trimMediaCacheIfUnused(forceClear = level >= TRIM_MEMORY_BACKGROUND)
         }
     }
 

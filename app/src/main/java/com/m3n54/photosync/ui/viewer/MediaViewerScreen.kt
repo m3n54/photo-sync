@@ -128,10 +128,27 @@ fun MediaViewerScreen(
         return
     }
 
-    val startIndex = remember(initialMediaId) {
-        items.indexOfFirst { it.media.mediaStoreId == initialMediaId }.coerceAtLeast(0)
+    val initialMatchIndex = remember(initialMediaId) {
+        items.indexOfFirst { it.media.mediaStoreId == initialMediaId }
     }
-    val pagerState = rememberPagerState(initialPage = startIndex, pageCount = { items.size })
+    var hasSyncedInitialPage by remember(initialMediaId) {
+        mutableStateOf(initialMatchIndex >= 0)
+    }
+    val pagerState = rememberPagerState(
+        initialPage = initialMatchIndex.coerceAtLeast(0),
+        pageCount = { items.size }
+    )
+    LaunchedEffect(initialMediaId, items) {
+        if (!hasSyncedInitialPage) {
+            val idx = items.indexOfFirst { it.media.mediaStoreId == initialMediaId }
+            if (idx >= 0) {
+                hasSyncedInitialPage = true
+                if (pagerState.currentPage != idx) {
+                    pagerState.scrollToPage(idx)
+                }
+            }
+        }
+    }
     val current = items.getOrNull(pagerState.currentPage)
     val settledEntry = items.getOrNull(pagerState.settledPage)
     var itemPendingDelete by remember { mutableStateOf<LocalMediaItem?>(null) }
@@ -390,6 +407,9 @@ private fun ZoomableImageBox(item: LocalMediaItem) {
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                             } else {
                                 offset = Offset.Zero
+                                if (pointerCount >= 2) {
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                }
                             }
                         }
                     } while (event.changes.any { it.pressed })

@@ -165,4 +165,63 @@ class AccountDataCleanerTest {
         assertEquals(heldGen, bus.currentGeneration())
         bus.releaseIfGeneration(heldGen)
     }
+
+    @Test
+    fun withDbWriteGuardRejectsWriteWhenEpochChangesOrWipePending() = runTest {
+        val store = InMemoryAuthStore()
+        val bus = BackupProgressBus()
+        val cleaner = AccountDataCleaner(app, store, db, bus, dispatcher)
+
+        var epoch = 5L
+        var executed = 0
+
+        // Matching epoch & no pending wipe -> allowed
+        val ok = cleaner.withDbWriteGuard(expectedEpoch = 5L, currentEpoch = { epoch }) {
+            executed++
+            true
+        }
+        assertEquals(true, ok)
+        assertEquals(1, executed)
+
+        // Epoch changed -> rejected
+        epoch = 6L
+        val stale = cleaner.withDbWriteGuard(expectedEpoch = 5L, currentEpoch = { epoch }) {
+            executed++
+            true
+        }
+        assertNull(stale)
+        assertEquals(1, executed)
+
+        // Pending wipe flag set -> rejected even with matching epoch
+        store.markPendingAccountDbWipe()
+        val whilePendingWipe = cleaner.withDbWriteGuard(expectedEpoch = 6L, currentEpoch = { epoch }) {
+            executed++
+            true
+        }
+        assertNull(whilePendingWipe)
+        assertEquals(1, executed)
+    }
+
+    @Test
+    fun wipeAccountDataReturnsFalseAndKeepsFlagWhenBusCannotBeAcquired() = runTest {
+        db.syncItemDao().upsert(
+            SyncedItemEntity(1L, "fp", "Camera", "image/jpeg", 10L, SyncStatus.SYNCED, "g1", "a1", null, 1L, "sha-1")
+        )
+        val store = InMemoryAuthStore().apply { markPendingAccountDbWipe() }
+        val bus = BackupProgressBus()
+        val heldGen = bus.tryAcquireGeneration()!!
+        val cleaner = AccountDataCleaner(app, store, db, bus, dispatcher)
+
+        val wiped = cleaner.wipeAccountData(stopActiveSync = false)
+
+        assertFalse(wiped)
+        assertTrue(store.hasPendingAccountDbWipe())
+        assertEquals(1, db.syncItemDao().getAll().size)
+
+        // Once active sync releases bus, retry succeeds cleanly.
+        bus.releaseIfGeneration(heldGen)
+        assertTrue(cleaner.wipeAccountData(stopActiveSync = false))
+        assertFalse(store.hasPendingAccountDbWipe())
+        assertEquals(0, db.syncItemDao().getAll().size)
+    }
 }

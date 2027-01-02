@@ -3,6 +3,7 @@ package com.m3n54.photosync.ui.gallery
 import android.content.ContentResolver
 import android.content.IntentSender
 import androidx.annotation.StringRes
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -41,6 +42,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
@@ -54,6 +56,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+@Immutable
 data class MediaItemWithStatus(
     val media: LocalMediaItem,
     val status: SyncStatus,
@@ -61,11 +64,15 @@ data class MediaItemWithStatus(
     val canDeleteLocal: Boolean = false
 )
 
+@Immutable
 sealed interface GalleryGridItem {
+    @Immutable
     data class DateHeader(val dateLabel: String) : GalleryGridItem
+    @Immutable
     data class MediaTile(val entry: MediaItemWithStatus) : GalleryGridItem
 }
 
+@Immutable
 data class GalleryDateSection(
     val dateLabel: String,
     val items: List<MediaItemWithStatus>
@@ -89,6 +96,8 @@ data class GalleryUiState(
     val activeFreeUpBytes: Long = 0L,
     val hasPartialMediaAccess: Boolean = false,
     val isFreeUpInProgress: Boolean = false,
+    val isRecoveringHistory: Boolean = false,
+    val failedCount: Int = 0,
     val gridColumns: Int = SyncSettings.DEFAULT_GRID_COLUMNS
 )
 
@@ -130,12 +139,27 @@ object GalleryStateMapper {
         selectedBucket: String?,
         settings: SyncSettings = SyncSettings()
     ): GalleryUiState {
+        val clampedColumns = settings.galleryGridColumns.coerceIn(
+            SyncSettings.MIN_GRID_COLUMNS,
+            SyncSettings.MAX_GRID_COLUMNS
+        )
+        if (media.isEmpty()) {
+            return GalleryUiState(gridColumns = clampedColumns)
+        }
         val index = DuplicateIndex.fromRecords(records)
         val buckets = MediaStoreRepository.extractBuckets(media)
         val effectiveBucket = if (selectedBucket != null && selectedBucket in buckets) {
             selectedBucket
         } else {
             null
+        }
+
+        val globalFailedCount = media.count { item ->
+            val record = index.recordsById[item.mediaStoreId]
+            record != null &&
+                record.status == SyncStatus.FAILED &&
+                record.fingerprint == item.fingerprint &&
+                !DuplicateChecker.isAlreadySynced(item, index)
         }
 
         val scopedMedia = if (effectiveBucket == null) {
@@ -233,6 +257,7 @@ object GalleryStateMapper {
             activePendingBackupIds = pendingTargets,
             activeFreeUpTargets = freeUpTargets,
             activeFreeUpBytes = freeUpBytes,
+            failedCount = globalFailedCount,
             gridColumns = settings.galleryGridColumns.coerceIn(
                 SyncSettings.MIN_GRID_COLUMNS,
                 SyncSettings.MAX_GRID_COLUMNS
@@ -258,13 +283,17 @@ class GalleryViewModel(
     private val contentResolver: ContentResolver,
     private val progressBus: BackupProgressBus = BackupProgressBus(),
     isSignedInSource: Flow<Boolean> = flowOf(false),
+    isRecoveringHistorySource: Flow<Boolean> = flowOf(false),
     private val folderAlbumDao: FolderAlbumDao? = null,
     private val fetchRemoteAppAlbums: (suspend () -> List<RemoteAlbumInfo>)? = null,
     private val onRefreshAuthSession: () -> Unit = {},
-    private val onStartBackupAction: (List<Long>, BackupAlbumTarget) -> Unit = { _, _ -> },
+    private val onStartBackupAction: (List<Long>, BackupAlbumTarget) -> Boolean = { _, _ -> true },
     private val onStopBackupAction: () -> Unit = {},
     private val authEpochProvider: () -> Long = { 0L },
     private val onBeforeReadDb: suspend () -> Unit = {},
+    private val onGuardedDbWrite: suspend (expectedEpoch: Long, block: suspend () -> Unit) -> Unit? = { expectedEpoch, block ->
+        if (authEpochProvider() == expectedEpoch) block() else null
+    },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
 ) : ViewModel() {
@@ -321,6 +350,7 @@ class GalleryViewModel(
 
     private val recoverableQueue = ArrayDeque<RecoverableDeleteItem>()
     private var activeRecoverableItem: RecoverableDeleteItem? = null
+    private var recoverableDeletedCount: Int = 0
     private var freeUpStartEpoch: Long = 0L
 
     internal var pendingDeleteIds: List<Long>
@@ -341,6 +371,19 @@ class GalleryViewModel(
             )
         }
         .distinctUntilChanged()
+
+    val isFreeUpInProgress: StateFlow<Boolean> = freeUpInProgress.asStateFlow()
+
+    val isRecoveringHistory: StateFlow<Boolean> = isRecoveringHistorySource
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    private val busyFlagsFlow = combine(
+        freeUpInProgress,
+        isRecoveringHistorySource.distinctUntilChanged()
+    ) { isFreeUpBusy, isRecovering ->
+        isFreeUpBusy to isRecovering
+    }.distinctUntilChanged()
 
     private val mergedStateFlow = combine(
         mediaCacheRepo.mediaFlow,
@@ -363,9 +406,9 @@ class GalleryViewModel(
         mergedStateFlow,
         selectedIds,
         partialAccess,
-        freeUpInProgress,
+        busyFlagsFlow,
         gridColumnsFlow
-    ) { base, selection, isPartial, isFreeUpBusy, gridColumns ->
+    ) { base, selection, isPartial, (isFreeUpBusy, isRecovering), gridColumns ->
         val validSelection = if (selection.isEmpty()) emptySet() else {
             selection.filterTo(LinkedHashSet(selection.size)) { it in base.visibleIdSet }
         }
@@ -391,6 +434,7 @@ class GalleryViewModel(
             activeFreeUpBytes = activeFreeUpBytes,
             hasPartialMediaAccess = isPartial,
             isFreeUpInProgress = isFreeUpBusy,
+            isRecoveringHistory = isRecovering,
             gridColumns = gridColumns
         )
     }.flowOn(defaultDispatcher)
@@ -398,13 +442,32 @@ class GalleryViewModel(
 
     init {
         viewModelScope.launch(ioDispatcher) {
-            runCatching { onBeforeReadDb() }
+            try {
+                onBeforeReadDb()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Startup clean will retry on next DB access
+            }
+        }
+        viewModelScope.launch {
+            isSignedIn.collect { signedIn ->
+                if (!signedIn) {
+                    albumRefreshJob?.cancel()
+                }
+            }
         }
     }
 
     fun refreshAuthSession() {
         viewModelScope.launch(ioDispatcher) {
-            runCatching { onRefreshAuthSession() }
+            try {
+                onRefreshAuthSession()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Best effort session refresh
+            }
         }
     }
 
@@ -423,23 +486,33 @@ class GalleryViewModel(
                 val remoteAlbums = fetcher()
                 if (authEpochProvider() != startEpoch) return@launch
 
-                val existingByBucket = dao.getAll().associateBy { it.bucketName }
-                val now = System.currentTimeMillis()
-                val merged = LinkedHashMap<String, FolderAlbumEntity>()
+                val remoteIdsByTitle = LinkedHashMap<String, MutableList<String>>()
                 for (album in remoteAlbums) {
                     val title = BackupAlbumTarget.sanitizeAlbumTitle(album.title) ?: continue
                     val id = album.id.trim().takeIf { it.isNotEmpty() } ?: continue
-                    if (title in merged) continue
-                    val existing = existingByBucket[title]
-                    merged[title] = FolderAlbumEntity(
-                        bucketName = title,
-                        googleAlbumId = id,
-                        albumTitle = title,
-                        createdAt = existing?.createdAt ?: now
-                    )
+                    remoteIdsByTitle.getOrPut(title) { mutableListOf() }.add(id)
                 }
-                if (merged.isNotEmpty() && authEpochProvider() == startEpoch) {
-                    dao.upsertAll(merged.values.toList())
+                if (remoteIdsByTitle.isNotEmpty()) {
+                    onGuardedDbWrite(startEpoch) {
+                        val existingByBucket = dao.getAll().associateBy { it.bucketName }
+                        val now = System.currentTimeMillis()
+                        val merged = ArrayList<FolderAlbumEntity>(remoteIdsByTitle.size)
+                        for ((title, ids) in remoteIdsByTitle) {
+                            val existing = existingByBucket[title]
+                            val preferredId = existing?.googleAlbumId?.takeIf { it in ids } ?: ids.first()
+                            merged.add(
+                                FolderAlbumEntity(
+                                    bucketName = title,
+                                    googleAlbumId = preferredId,
+                                    albumTitle = title,
+                                    createdAt = existing?.createdAt ?: now
+                                )
+                            )
+                        }
+                        if (merged.isNotEmpty()) {
+                            dao.upsertAll(merged)
+                        }
+                    }
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -462,7 +535,15 @@ class GalleryViewModel(
         if (albumTarget is BackupAlbumTarget.CustomAlbum) {
             lastUsedCustomAlbum.value = BackupAlbumTarget.sanitizeAlbumTitle(albumTarget.title)
         }
-        onStartBackupAction(ids, albumTarget)
+        val started = try {
+            onStartBackupAction(ids, albumTarget)
+        } catch (_: Exception) {
+            false
+        }
+        if (!started) {
+            _freeUpEvents.trySend(FreeUpEvent.ShowToast(R.string.sync_start_failed))
+            return
+        }
         if (clearCurrentSelection) {
             clearSelection()
         }
@@ -474,9 +555,13 @@ class GalleryViewModel(
 
     fun refreshGallery() {
         viewModelScope.launch(ioDispatcher) {
-            runCatching {
+            try {
                 onBeforeReadDb()
                 mediaCacheRepo.refresh(force = true)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Best effort gallery refresh
             }
         }
     }
@@ -488,6 +573,12 @@ class GalleryViewModel(
     fun selectBucket(bucket: String?) {
         selectedBucket.value = bucket
         selectedIds.value = emptySet()
+    }
+
+    fun ensureItemVisibleInGallery(mediaStoreId: Long) {
+        if (selectedBucket.value != null && mediaStoreId !in uiState.value.visibleIdSet) {
+            selectBucket(null)
+        }
     }
 
     fun setGalleryGridColumns(columns: Int) {
@@ -517,6 +608,7 @@ class GalleryViewModel(
         if (candidates.isEmpty() || maxVerified <= 0) return emptyList()
         return withContext(ioDispatcher) {
             onBeforeReadDb()
+            val hashBuffer = ByteArray(ContentHasher.BUFFER_SIZE)
             FreeUpVerifier.verifyItemsBeforeDelete(
                 items = candidates,
                 recordsLookup = { ids ->
@@ -526,7 +618,7 @@ class GalleryViewModel(
                     mediaRepo.loadMediaByIds(ids).associateBy { it.mediaStoreId }
                 },
                 hashContent = { uri, onChunkRead ->
-                    ContentHasher.sha256(contentResolver, uri, onChunkRead)
+                    ContentHasher.sha256(contentResolver, uri, onChunkRead, hashBuffer)
                 },
                 maxVerified = maxVerified,
                 ioDispatcher = ioDispatcher
@@ -593,6 +685,7 @@ class GalleryViewModel(
                     }
                     if (legacyResult.recoverableItems.isNotEmpty()) {
                         recoverableQueue.clear()
+                        recoverableDeletedCount = 0
                         recoverableQueue.addAll(legacyResult.recoverableItems)
                         awaitingUserAction = launchNextRecoverable()
                     }
@@ -636,12 +729,28 @@ class GalleryViewModel(
     fun onRecoverableDeleteResult(approved: Boolean) {
         val current = activeRecoverableItem
         activeRecoverableItem = null
+        if (!approved) {
+            recoverableQueue.clear()
+            val deletedSoFar = recoverableDeletedCount
+            recoverableDeletedCount = 0
+            freeUpInProgress.value = false
+            if (deletedSoFar > 0) {
+                _freeUpEvents.trySend(
+                    FreeUpEvent.ShowToast(
+                        messageResId = R.string.free_up_deleted_count,
+                        formatArgs = listOf(deletedSoFar)
+                    )
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             try {
-                if (approved && current != null && authEpochProvider() == freeUpStartEpoch) {
+                if (current != null && authEpochProvider() == freeUpStartEpoch) {
                     val reVerified = verifyEligibleForDelete(listOf(current.media), maxVerified = 1)
                     if (reVerified.isNotEmpty() && authEpochProvider() == freeUpStartEpoch) {
-                        if (MediaDeleteHelper.deleteSingleLegacyUri(contentResolver, current.contentUri)) {
+                        if (MediaDeleteHelper.deleteSingleLegacyUri(contentResolver, reVerified.first())) {
+                            recoverableDeletedCount++
                             markLocalDeleted(listOf(current.mediaStoreId))
                         }
                     }
@@ -652,7 +761,17 @@ class GalleryViewModel(
                 // Continue draining remaining recoverable queue
             }
             if (!launchNextRecoverable()) {
+                val totalDeleted = recoverableDeletedCount
+                recoverableDeletedCount = 0
                 freeUpInProgress.value = false
+                if (totalDeleted > 0) {
+                    _freeUpEvents.trySend(
+                        FreeUpEvent.ShowToast(
+                            messageResId = R.string.free_up_deleted_count,
+                            formatArgs = listOf(totalDeleted)
+                        )
+                    )
+                }
             }
         }
     }
@@ -662,7 +781,17 @@ class GalleryViewModel(
         _freeUpEvents.trySend(FreeUpEvent.ShowToast(R.string.free_up_permission_error))
         viewModelScope.launch {
             if (!launchNextRecoverable()) {
+                val totalDeleted = recoverableDeletedCount
+                recoverableDeletedCount = 0
                 freeUpInProgress.value = false
+                if (totalDeleted > 0) {
+                    _freeUpEvents.trySend(
+                        FreeUpEvent.ShowToast(
+                            messageResId = R.string.free_up_deleted_count,
+                            formatArgs = listOf(totalDeleted)
+                        )
+                    )
+                }
             }
         }
     }

@@ -174,7 +174,7 @@ fun SettingsScreen(
                                     pendingUnpinnedBrowser = target
                                 }
                             },
-                            enabled = canLaunchLogin
+                            enabled = canLaunchLogin && !uiState.isAuthTransitionInProgress
                         ) {
                             val browserLabel = selectedBrowser?.displayName ?: "Browser"
                             Text(
@@ -186,7 +186,10 @@ fun SettingsScreen(
                             )
                         }
                         if (uiState.isSignedIn) {
-                            OutlinedButton(onClick = { showSignOutDialog = true }) {
+                            OutlinedButton(
+                                onClick = { showSignOutDialog = true },
+                                enabled = !uiState.isAuthTransitionInProgress
+                            ) {
                                 Text(stringResource(R.string.settings_btn_sign_out))
                             }
                         }

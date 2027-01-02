@@ -12,6 +12,13 @@ data class SyncedBucketFingerprint(
     val fingerprint: String
 )
 
+data class ClaimedRemoteMedia(
+    val mediaStoreId: Long,
+    val googleMediaItemId: String,
+    val contentSha256: String?,
+    val status: SyncStatus
+)
+
 data class GallerySyncRecord(
     val mediaStoreId: Long,
     val fingerprint: String,
@@ -70,6 +77,16 @@ interface SyncItemDao {
 
     @Query("SELECT DISTINCT bucketName, fingerprint FROM synced_items WHERE status IN ('SYNCED', 'LOCAL_DELETED')")
     suspend fun getSyncedBucketFingerprints(): List<SyncedBucketFingerprint>
+
+    @Query(
+        """
+        SELECT mediaStoreId, googleMediaItemId, contentSha256, status
+        FROM synced_items
+        WHERE googleMediaItemId IS NOT NULL AND googleMediaItemId != ''
+          AND status IN ('SYNCED', 'LOCAL_DELETED')
+        """
+    )
+    suspend fun getClaimedRemoteMedia(): List<ClaimedRemoteMedia>
 
     @Query("SELECT * FROM synced_items WHERE mediaStoreId IN (:ids)")
     suspend fun getByIdsChunk(ids: List<Long>): List<SyncedItemEntity>
